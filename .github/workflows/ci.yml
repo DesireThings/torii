@@ -17,7 +17,7 @@ env:
   FRAMEWORK_REPOSITORY: 'ShikkesoraSIM/torii-framework'
   FRAMEWORK_REF: 'e07b38795275f49db1863d3b401385c145010b98'
   RESOURCES_REPOSITORY: 'ShikkesoraSIM/torii-hiding'
-  RESOURCES_REF: 'cb1648d8e6aeca89f2691d063d4591bb5c0963df'
+  RESOURCES_REF: 'b3014d392c65f5184675cc143e0b92159e1ba85f'
 
 jobs:
   inspect-code:

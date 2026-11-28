@@ -27,9 +27,9 @@ env:
   # ships with the framework via nuget.org — no extra fork to clone/pack,
   # so restore resolves everything straight from nuget.org.
   FRAMEWORK_REPOSITORY: 'ShikkesoraSIM/torii-framework'
-  FRAMEWORK_REF: 'e07b38795275f49db1863d3b401385c145010b98'
-  RESOURCES_REPOSITORY: 'ShikkesoraSIM/torii-hiding'
-  RESOURCES_REF: 'cb1648d8e6aeca89f2691d063d4591bb5c0963df'
+  FRAMEWORK_REF: '6a15f8790636b3f09842b4faa9b6c941429d0945'
+  RESOURCES_REPOSITORY: 'ShikkesoraSIM/torii-assets'
+  RESOURCES_REF: 'b6e4cee3b17e4e61d1e2bdbbab5cb4e9c8e6d19c'
 
 jobs:
   satori:
@@ -165,6 +165,16 @@ jobs:
             runtime: android
             artifact-name: torii-android
             executable: osu.Android-Signed.apk
+            android-project: osu.Android
+            release-apk: torii.apk
+          # The standalone VR app for Meta Quest (package sh.shikkesora.torii.vr, "Torii Nova VR"): built, patched and signed
+          # like the phone app, released as torii-quest.apk.
+          - os: ubuntu-latest
+            runtime: android-quest
+            artifact-name: torii-quest
+            executable: osu.Android.Quest-Signed.apk
+            android-project: osu.Android.Quest
+            release-apk: torii-quest.apk
 
     steps:
     - name: Checkout code
@@ -215,27 +225,27 @@ jobs:
         python-version: '3.13'
 
     - name: Setup Java for Android (Android only)
-      if: matrix.runtime == 'android'
+      if: startsWith(matrix.runtime, 'android')
       uses: actions/setup-java@v4
       with:
         distribution: 'microsoft'
         java-version: '21'
 
     - name: Setup Android SDK (Android only)
-      if: matrix.runtime == 'android'
+      if: startsWith(matrix.runtime, 'android')
       uses: android-actions/setup-android@v3
       with:
         # 'tools' ya no existe en el repo de Google.
         packages: platform-tools
 
     - name: Accept Android SDK licenses (Android only)
-      if: matrix.runtime == 'android'
+      if: startsWith(matrix.runtime, 'android')
       shell: bash
       run: |
         yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses || true
 
     - name: Install Android workload (Android only)
-      if: matrix.runtime == 'android'
+      if: startsWith(matrix.runtime, 'android')
       shell: bash
       run: |
         dotnet workload install android --version 11.0.100-rc.2.26509.2
@@ -321,8 +331,8 @@ jobs:
       shell: bash
       run: |
         echo "Cleaning previous build artifacts for ${{ matrix.runtime }}"
-        if [[ "${{ matrix.runtime }}" == "android" ]]; then
-          rm -rf osu.Android/bin osu.Android/obj
+        if [[ "${{ matrix.runtime }}" == android* ]]; then
+          rm -rf ${{ matrix.android-project }}/bin ${{ matrix.android-project }}/obj
         else
           rm -rf osu.Desktop/bin osu.Desktop/obj
         fi
@@ -333,8 +343,8 @@ jobs:
       shell: bash
       run: |
         echo "Restoring packages for runtime: ${{ matrix.runtime }}"
-        if [[ "${{ matrix.runtime }}" == "android" ]]; then
-          dotnet restore osu.Android/osu.Android.csproj \
+        if [[ "${{ matrix.runtime }}" == android* ]]; then
+          dotnet restore ${{ matrix.android-project }}/${{ matrix.android-project }}.csproj \
             --verbosity normal \
             --configfile nuget.config \
             --no-cache \
@@ -359,7 +369,7 @@ jobs:
           -p:AcceptAndroidSdkLicenses=true
 
     - name: Setup Android signing (Android only)
-      if: matrix.runtime == 'android'
+      if: startsWith(matrix.runtime, 'android')
       shell: bash
       env:
         ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -404,7 +414,7 @@ jobs:
             -alias osu \
             -storepass temp123 \
             -keypass temp123 \
-            -dname "CN=osu-torii-temp,OU=osu-torii,O=osu-torii,L=Unknown,S=Unknown,C=Unknown"
+            -dname "CN=torii-temp,OU=torii,O=torii,L=Unknown,S=Unknown,C=Unknown"
           echo "WARNING: Using temporary keystore! Please configure ANDROID_KEYSTORE_BASE64 secret for production builds."
         fi
 
@@ -417,7 +427,7 @@ jobs:
         ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
       run: |
         echo "Building for runtime: ${{ matrix.runtime }}"
-        if [[ "${{ matrix.runtime }}" == "android" ]]; then
+        if [[ "${{ matrix.runtime }}" == android* ]]; then
           # Build Android APK
           # Prefer signing values from secrets, fallback to temporary defaults.
           KEYSTORE_PASS="${ANDROID_KEYSTORE_PASSWORD:-temp123}"
@@ -435,7 +445,7 @@ jobs:
             exit 1
           fi
           
-          dotnet publish osu.Android/osu.Android.csproj \
+          dotnet publish ${{ matrix.android-project }}/${{ matrix.android-project }}.csproj \
             --configuration Release \
             --verbosity normal \
             --no-restore \
@@ -458,10 +468,10 @@ jobs:
           # any .apk otherwise — under .NET 10 + CoreCLR-experimental the
           # build sometimes drops only an unsigned APK and we'll sign it
           # explicitly below.
-          ALL_APKS=$(find osu.Android/bin/Release/ -name "*.apk" 2>/dev/null || true)
+          ALL_APKS=$(find ${{ matrix.android-project }}/bin/Release/ -name "*.apk" 2>/dev/null || true)
           if [[ -z "$ALL_APKS" ]]; then
             echo "ERROR: No APK file found after build!"
-            find osu.Android/bin/Release/ -type f 2>&1 | head -50 || true
+            find ${{ matrix.android-project }}/bin/Release/ -type f 2>&1 | head -50 || true
             exit 1
           fi
 
@@ -617,20 +627,20 @@ jobs:
         fi
 
     - name: Download Satori 11
-      if: matrix.runtime != 'android'
+      if: ${{ !startsWith(matrix.runtime, 'android') }}
       uses: actions/download-artifact@v4
       with:
         name: satori-net11-${{ matrix.runtime }}
         path: satori-payload
 
     - name: Attach and verify Satori 11
-      if: matrix.runtime != 'android'
+      if: ${{ !startsWith(matrix.runtime, 'android') }}
       shell: bash
       run: |
         python3 .github/scripts/satori_runtime.py overlay "${{ matrix.runtime }}" satori-payload --output "publish/${{ matrix.runtime }}"
 
     - name: Resolve desktop executable name
-      if: matrix.runtime != 'android'
+      if: ${{ !startsWith(matrix.runtime, 'android') }}
       shell: bash
       run: |
         PUBLISH_DIR="publish/${{ matrix.runtime }}"
@@ -683,12 +693,12 @@ jobs:
         echo "RESOLVED_EXECUTABLE=$RESOLVED" >> "$GITHUB_ENV"
 
     - name: Set executable permissions (Linux/macOS)
-      if: (matrix.os == 'ubuntu-latest' || startsWith(matrix.os, 'macos-')) && matrix.runtime != 'android'
+      if: (matrix.os == 'ubuntu-latest' || startsWith(matrix.os, 'macos-')) && !startsWith(matrix.runtime, 'android')
       shell: bash
       run: chmod +x "publish/${{ matrix.runtime }}/${RESOLVED_EXECUTABLE}"
 
     - name: Compute osu.Game.dll MD5 hash
-      if: matrix.runtime != 'android'
+      if: ${{ !startsWith(matrix.runtime, 'android') }}
       shell: bash
       run: |
         # IMPORTANT: hash osu.Game.dll, NOT the bootstrapper executable.
@@ -743,6 +753,8 @@ jobs:
       # Bug discovered 2026-05-11 when Shikkesora's Pixel showed unbadged in
       # her own friend list. Running it as a separate step (instead of
       # branching the desktop step) keeps the desktop hash logic untouched.
+      #
+      # The Quest app is Android too and reports this very hash, so it's registered once, by the phone build.
       if: matrix.runtime == 'android'
       shell: bash
       run: |
@@ -755,6 +767,7 @@ jobs:
         echo "Hash for android (ApplicationDisplayVersion '${VERSION}'): $HASH"
 
     - name: Upload hash artifact
+      if: matrix.runtime != 'android-quest'
       uses: actions/upload-artifact@v4
       with:
         name: hash-${{ matrix.runtime }}-${{ needs.version.outputs.version }}
@@ -762,7 +775,7 @@ jobs:
         retention-days: 30
 
     - name: Drop XML docs from the publish
-      if: matrix.runtime != 'android'
+      if: ${{ !startsWith(matrix.runtime, 'android') }}
       shell: bash
       run: |
         # 4,6 MB de comentarios en texto plano al lado del exe que no sirven en
@@ -770,7 +783,7 @@ jobs:
         find "publish/${{ matrix.runtime }}" -maxdepth 1 -name '*.xml' -delete || true
 
     - name: Create Velopack package
-      if: matrix.runtime != 'android'
+      if: ${{ !startsWith(matrix.runtime, 'android') }}
       shell: bash
       run: |
         if [[ "${{ matrix.runtime }}" == osx-* ]] && [[ "${{ matrix.os }}" != macos* ]]; then
@@ -818,7 +831,7 @@ jobs:
           <key>CFBundleURLTypes</key>
           <array>
             <dict>
-              <key>CFBundleURLName</key><string>osu! links</string>
+              <key>CFBundleURLName</key><string>Torii links</string>
               <key>CFBundleURLSchemes</key><array><string>osu</string><string>osump</string></array>
             </dict>
           </array>
@@ -948,10 +961,10 @@ jobs:
           done
         fi
         # Android APK rename — user-facing filename, follows rebrand.
-        if [[ "${{ matrix.runtime }}" == "android" ]]; then
+        if [[ "${{ matrix.runtime }}" == android* ]]; then
           mkdir -p Releases
           if [ -f "publish/${{ matrix.runtime }}/${{ matrix.executable }}" ]; then
-            cp "publish/${{ matrix.runtime }}/${{ matrix.executable }}" "Releases/torii.apk"
+            cp "publish/${{ matrix.runtime }}/${{ matrix.executable }}" "Releases/${{ matrix.release-apk }}"
           fi
         fi
 
@@ -1016,8 +1029,8 @@ jobs:
             required_files+=("Releases/Torii-macOS-AppleSilicon.zip")
             required_files+=("Releases/portable-${{ matrix.runtime }}.zip")
             ;;
-          android)
-            required_files+=("Releases/torii.apk")
+          android|android-quest)
+            required_files+=("Releases/${{ matrix.release-apk }}")
             ;;
         esac
 
@@ -1176,6 +1189,7 @@ jobs:
           [torii-macos-intel]="Torii-macOS-Intel.zip"
           [torii-macos-apple-silicon]="Torii-macOS-AppleSilicon.zip"
           [torii-android]="torii.apk"
+          [torii-quest]="torii-quest.apk"
         )
         VERSION="${{ needs.version.outputs.version }}"
 
@@ -1205,7 +1219,7 @@ jobs:
 
           if [ "$fetched" != "1" ]; then
             # android no existe en el stream estable: ahi no es un error.
-            if [ "$name" = "torii-android" ]; then
+            if [ "$name" = "torii-android" ] || [ "$name" = "torii-quest" ]; then
               echo "no android artifact on this stream, skipping"
             else
               echo "::error::${file} (artifact ${art}) could not be recovered after 3 attempts"
@@ -1229,6 +1243,7 @@ jobs:
           "portable-linux-x64.tar.gz"
           "portable-linux-arm64.tar.gz"
           "torii.apk"
+          "torii-quest.apk"
           "Torii-macOS-Intel.zip"
           "Torii-macOS-AppleSilicon.zip"
           "portable-osx-x64.zip"
@@ -1312,6 +1327,7 @@ jobs:
         ### Platform Notes
         - **macOS:** if needed, allow the app in System Settings because it is not notarized.
         - **Android APK:** \`torii.apk\`
+        - **Meta Quest APK (standalone VR):** \`torii-quest.apk\` (sideload it onto the headset)
         - **Android:** si el celular rechaza el APK por politica de firma, bajalo desde la pagina de descargas del server.
         EOF
 

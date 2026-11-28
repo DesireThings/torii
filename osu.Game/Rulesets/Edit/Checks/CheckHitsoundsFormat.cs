@@ -49,11 +49,13 @@ namespace osu.Game.Rulesets.Edit.Checks
                     if (!AudioCheckUtils.HasAudioExtension(file.Filename) || !probablyHasAudioData(data))
                         continue;
 
-                    var format = AudioInspector.GetFormat(data);
+                    AudioFormat format = AudioInspector.GetFormat(data);
 
+                    // If the format is not supported by torii_audio
                     if (format == AudioFormat.Unknown)
                     {
                         yield return new IssueTemplateFormatUnsupported(this).Create(file.Filename);
+
                         continue;
                     }
 

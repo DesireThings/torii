@@ -5,6 +5,7 @@ using System;
 using osu.Framework.Allocation;
 using osu.Framework.Audio;
 using osu.Framework.Audio.Sample;
+using osu.Framework.Extensions.Color4Extensions;
 using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Shapes;
@@ -68,7 +69,7 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
                         [
                             title = new OsuSpriteText
                             {
-                                Text = "Refining star difficulty range...",
+                                Text = "Calibrating Torii star tier...",
                                 Padding = new MarginPadding { Bottom = 20 },
                                 Font = OsuFont.Style.Title,
                                 Anchor = Anchor.TopCentre,
@@ -77,23 +78,25 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
                             centerContainer = new Container
                             {
                                 RelativeSizeAxes = Axes.X,
-                                Height = 90,
+                                Height = 94,
                                 Anchor = Anchor.TopCentre,
                                 Origin = Anchor.TopCentre,
                                 Masking = true,
-                                CornerRadius = 8,
+                                CornerRadius = 10,
+                                BorderThickness = 1.5f,
+                                BorderColour = Color4Extensions.FromHex(@"66d9ff").Opacity(0.35f),
                                 Children =
                                 [
                                     new Box
                                     {
-                                        Alpha = 0.4f,
+                                        Alpha = 0.45f,
                                         Colour = overlayColourProvider.Background4,
                                         RelativeSizeAxes = Axes.Both,
                                     },
                                     bars = new Container<Bar>
                                     {
                                         RelativeSizeAxes = Axes.Both,
-                                        Padding = new MarginPadding { Top = 40, Horizontal = 3 },
+                                        Padding = new MarginPadding { Top = 38, Horizontal = 4 },
                                     },
                                 ]
                             },
@@ -106,7 +109,7 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
                             },
                             explainer = new OsuSpriteText
                             {
-                                Text = "Difficulty range is calculated to suit the two players.",
+                                Text = "Difficulty range adapts to both players' ratings.",
                                 Padding = new MarginPadding { Top = 20 },
                                 Font = OsuFont.Style.Heading2,
                                 Anchor = Anchor.TopCentre,
@@ -159,6 +162,10 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
 
         private float starRating { get; set; } = 5;
 
+        private float targetStarRating { get; set; } = 5;
+
+        private float rouletteProgress { get; set; } = 0;
+
         private float amplitude { get; set; } = 0;
 
         private float stdDev { get; set; } = 6;
@@ -175,12 +182,17 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
 
             using (BeginDelayedSequence(delay += 500))
             {
-                Schedule(() => animateGaussianCurve = true);
+                Schedule(() =>
+                {
+                    targetStarRating = starRating;
+                    rouletteProgress = 0f;
+                    animateGaussianCurve = true;
+                });
 
-                this.TransformTo(nameof(starRating), starRating < 5 ? starRating + 4 : starRating - 4);
-                this.TransformTo(nameof(starRating), starRating, 4000, new CubicBezierEasingFunction(easeIn: 0.3, easeOut: 0.5));
-                this.TransformTo(nameof(amplitude), 1f, 4000, new CubicBezierEasingFunction(easeIn: 0.1, easeOut: 0.8));
-                this.TransformTo(nameof(stdDev), 0.3f, 4500, new CubicBezierEasingFunction(easeIn: 0.2, easeOut: 0.7));
+                // Smooth continuous damped-wave roulette sweep that glides slowly into targetStarRating
+                this.TransformTo(nameof(rouletteProgress), 1f, 4400, Easing.OutCubic);
+                this.TransformTo(nameof(amplitude), 1f, 4200, Easing.OutSine);
+                this.TransformTo(nameof(stdDev), 0.35f, 4500, Easing.OutCubic);
 
                 explainer.Delay(400)
                          .FadeIn(200);
@@ -202,22 +214,22 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
                         AutoSizeAxes = Axes.Both,
                         RelativePositionAxes = Axes.X,
                         X = starRating * 0.1f,
-                        Y = 34,
+                        Y = 33,
                         Colour = starRating < OsuColour.STAR_DIFFICULTY_DEFINED_COLOUR_CUTOFF ? colours.ForStarDifficulty(starRating) : colours.ForStarDifficultyText(starRating),
-                        Spacing = new Vector2(4, 0),
+                        Spacing = new Vector2(3, 0),
                         Children =
                         [
                             new OsuSpriteText
                             {
                                 Text = FormattableString.Invariant($"~{starRating:F2}"),
-                                Font = OsuFont.GetFont(size: 24, weight: FontWeight.Bold),
+                                Font = OsuFont.GetFont(size: 19, weight: FontWeight.Bold),
                                 Anchor = Anchor.Centre,
                                 Origin = Anchor.Centre,
                             },
                             new SpriteIcon
                             {
                                 Icon = FontAwesome.Solid.Star,
-                                Size = new Vector2(19),
+                                Size = new Vector2(15),
                                 Anchor = Anchor.Centre,
                                 Origin = Anchor.Centre,
                             },
@@ -232,14 +244,14 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
                              .ScaleTo(0)
                              .ScaleTo(1, 400, Easing.OutElasticQuarter);
 
-                    title.Text = "Star rating has been decided!";
+                    title.Text = "Match tier locked!";
 
                     using (BeginDelayedSequence(1050))
                     {
                         explainer.FadeInFromZero(200);
                         Schedule(() =>
                         {
-                            explainer.Text = "There's always a chance that you get maps outside this range";
+                            explainer.Text = "Maps slightly outside this tier may still appear.";
                             noticeSample?.Play();
                         });
                     }
@@ -296,6 +308,10 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
             if (!animateGaussianCurve)
                 return;
 
+            float swing = MathF.Cos(rouletteProgress * MathF.PI * 5f) * MathF.Pow(1f - rouletteProgress, 1.85f) * 3.8f;
+            float gentleDrift = MathF.Sin((float)(Time.Current * 0.003)) * 0.04f;
+            starRating = Math.Clamp(targetStarRating + swing + gentleDrift, 0.5f, 9.5f);
+
             const float min_alpha = 0.4f;
 
             foreach (var bar in bars)
@@ -327,14 +343,15 @@ namespace osu.Game.Screens.OnlinePlay.Matchmaking.RankedPlay.Intro
 
             if (Math.Abs(lastTickStdDev - stdDev) <= 0.075) return;
 
-            var tickChannel = tickSample!.GetChannel();
-            tickChannel.Frequency.Value = 1 + amplitude * 0.3f;
-            tickChannel.Volume.Value = 0.5 + amplitude * 0.5;
-            tickChannel.Play();
-
-            if (stdDev < 1)
+            if (tickSample?.GetChannel() is { } tickChannel)
             {
-                var tickFinalChannel = tickFinalSample!.GetChannel();
+                tickChannel.Frequency.Value = 1 + amplitude * 0.3f;
+                tickChannel.Volume.Value = 0.5 + amplitude * 0.5;
+                tickChannel.Play();
+            }
+
+            if (stdDev < 1 && tickFinalSample?.GetChannel() is { } tickFinalChannel)
+            {
                 tickFinalChannel.Frequency.Value = 1 + amplitude * 0.3f;
                 tickFinalChannel.Volume.Value = 0.1f + amplitude * 0.4f;
                 tickFinalChannel.Play();

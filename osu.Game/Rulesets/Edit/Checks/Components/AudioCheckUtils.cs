@@ -15,13 +15,24 @@ namespace osu.Game.Rulesets.Edit.Checks.Components
         public static bool HasAudioExtension(string filename) => SupportedExtensions.AUDIO_EXTENSIONS.Contains(Path.GetExtension(filename).ToLowerInvariant());
 
         /// <summary>
-        /// Gets the content-sniffed <see cref="AudioFormat"/> from a stream.
+        /// Gets the audio format (<see cref="AudioFormat"/>) from a stream using <c>torii_audio</c>.
         /// </summary>
-        public static AudioFormat GetAudioFormat(Stream data) => AudioInspector.GetFormat(data);
+        /// <param name="data">The audio file stream.</param>
+        /// <returns>The <see cref="AudioFormat"/> of the audio, or <see cref="AudioFormat.Unknown"/> if detection fails.</returns>
+        public static AudioFormat GetAudioFormat(Stream data)
+        {
+            if (data.Length <= 0)
+                return AudioFormat.Unknown;
+
+            return AudioInspector.GetFormat(data);
+        }
 
         /// <summary>
         /// Gets the audio format for a specific file in a beatmapset.
         /// </summary>
+        /// <param name="context">The beatmap verifier context.</param>
+        /// <param name="filename">The filename to check.</param>
+        /// <returns>The <see cref="AudioFormat"/> of the audio file, or <see cref="AudioFormat.Unknown"/> if detection fails.</returns>
         public static AudioFormat GetAudioFormatFromFile(BeatmapVerifierContext context, string filename)
         {
             var beatmapSet = context.CurrentDifficulty.Playable.BeatmapInfo.BeatmapSet;

@@ -35,7 +35,7 @@ namespace osu.Game.Rulesets.Edit.Checks
 
             var audioFormat = AudioCheckUtils.GetAudioFormatFromFile(context, context.CurrentDifficulty.Playable.Metadata.AudioFile);
 
-            // If the format is not supported
+            // If the format is not supported by torii_audio
             if (audioFormat == AudioFormat.Unknown)
             {
                 yield return new IssueTemplateFormatUnsupported(this).Create(audioFile.Filename);

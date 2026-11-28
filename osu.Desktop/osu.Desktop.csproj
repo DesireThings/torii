@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup Label="Project">
-    <TargetFramework>net11.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <OutputType>WinExe</OutputType>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>Torii Nova, a community rhythm game client.</Description>
@@ -57,6 +57,11 @@
   <ItemGroup Label="Nova Renderers">
     <Content Include="runtimes\win-x64\dxvk\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="runtimes\win-x64\zink\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <!-- Torii: the Khronos OpenXR loader for VR on Windows (which has no system-wide one; Linux uses the distribution's). -->
+  <ItemGroup Label="OpenXR Loader" Condition="'$(RuntimeIdentifier)' == '' or $(RuntimeIdentifier.StartsWith('win'))">
+    <Content Include="runtimes\win-x64\openxr\**\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- config de macOS -->

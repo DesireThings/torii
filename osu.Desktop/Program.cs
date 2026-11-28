@@ -3,6 +3,7 @@
 
 using System;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using osu.Desktop.LegacyIpc;
@@ -14,6 +15,8 @@ using osu.Framework.Platform;
 using osu.Game;
 using osu.Game.IPC;
 using osu.Game.Tournament;
+using osu.Game.VR;
+using osu.Desktop.VR;
 using SDL;
 using Velopack;
 
@@ -22,12 +25,10 @@ namespace osu.Desktop
     public static class Program
     {
 #if DEBUG
-        private const string base_game_name = @"osu-development";
+        private const string base_game_name = @"torii-development";
 #else
-        // torii nova: usamos la MISMA data dir que la Nova vieja (%APPDATA%/osu-torii)
-        // asi el update es seamless: el usuario conserva skins, settings, mapas, scores,
-        // collections, todo. toriirefresh REEMPLAZA a Nova, no convive con ella.
-        private const string base_game_name = @"osu-torii";
+        private const string base_game_name = @"torii";
+        private const string legacy_game_name = @"osu-torii";
 #endif
 
         /// <summary>
@@ -48,12 +49,26 @@ namespace osu.Desktop
             else
                 defaultFolder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), base_game_name);
 
+#if !DEBUG
+            string legacyFolder = Path.Combine(Path.GetDirectoryName(defaultFolder)!, legacy_game_name);
+            if (!Directory.Exists(defaultFolder) && Directory.Exists(legacyFolder))
+            {
+                try
+                {
+                    Directory.Move(legacyFolder, defaultFolder);
+                }
+                catch
+                {
+                }
+            }
+#endif
+
             string storageIni = Path.Combine(defaultFolder, "storage.ini");
             if (File.Exists(storageIni))
             {
                 try
                 {
-                    foreach (string line in File.ReadLines(storageIni))
+                    foreach (string line in File.ReadAllLines(storageIni))
                     {
                         string trimmed = line.Trim();
                         if (trimmed.StartsWith("FullPath", StringComparison.OrdinalIgnoreCase))
@@ -103,7 +118,7 @@ namespace osu.Desktop
 
             try
             {
-                foreach (string rawLine in File.ReadLines(iniPath))
+                foreach (string rawLine in File.ReadAllLines(iniPath))
                 {
                     string line = rawLine.Trim();
                     if (line.Length == 0 || line.StartsWith('#') || line.StartsWith(';'))
@@ -131,13 +146,13 @@ namespace osu.Desktop
             return null;
         }
 
-        private static FileStream? beginVulkanSessionRecovery(string storageFolder, ref string? configuredRenderer)
+        private static FileStream? beginVulkanSessionRecovery(string storageFolder)
         {
             string frameworkIni = Path.Combine(storageFolder, "framework.ini");
             string markerPath = Path.Combine(storageFolder, ".torii-vulkan-session");
             FileStream? marker = null;
 
-            if (!isVulkanRenderer(configuredRenderer))
+            if (!isVulkanConfigured(frameworkIni))
             {
                 try
                 {
@@ -160,7 +175,6 @@ namespace osu.Desktop
                 if (marker.Length > 0)
                 {
                     resetRendererToAutomatic(frameworkIni);
-                    configuredRenderer = "Automatic";
                     finishVulkanSession(marker);
                     Logger.Log("[Torii] La sesion Vulkan anterior no cerro bien; renderer reseteado a Automatic.", LoggingTarget.Runtime, LogLevel.Important);
                     return null;
@@ -191,7 +205,7 @@ namespace osu.Desktop
 
             try
             {
-                foreach (string rawLine in File.ReadLines(frameworkIni))
+                foreach (string rawLine in File.ReadAllLines(frameworkIni))
                 {
                     string line = rawLine.Trim();
                     int eq = line.IndexOf('=');
@@ -209,8 +223,9 @@ namespace osu.Desktop
             return null;
         }
 
-        private static bool isVulkanRenderer(string? value)
+        private static bool isVulkanConfigured(string frameworkIni)
         {
+            string? value = readConfiguredRenderer(frameworkIni);
             if (string.IsNullOrEmpty(value))
                 return false;
 
@@ -344,10 +359,7 @@ namespace osu.Desktop
             // Lazer and stable share the same executable name.
             // Stable sets this setting to "Off", which may not be what we want, so let's force it back to the default "Auto" on startup.
             if (OperatingSystem.IsWindows())
-            {
-                disableWindowsPowerThrottling();
                 NVAPI.ThreadedOptimisations = NvThreadControlSetting.OGL_THREAD_CONTROL_DEFAULT;
-            }
 
             // This is a safe default. Localised usages should specify lower values as required.
             AppDomain.CurrentDomain.SetData("REGEX_DEFAULT_MATCH_TIMEOUT", TimeSpan.FromMilliseconds(1000));
@@ -392,6 +404,25 @@ namespace osu.Desktop
             string gameName = base_game_name;
             bool tournamentClient = false;
 
+            // Torii: --vr presents through an OpenXR runtime (SteamVR; or e.g. Monado, which simulates a headset) instead of the window.
+            // The game switches in and out of this mode by restarting itself (see DesktopVRModeControl).
+            bool vr = args.Contains(DesktopVRModeControl.VR_ARGUMENT);
+
+            waitForReplacedInstance(args);
+
+            if (vr)
+            {
+                // Must happen before the game is constructed, as config defaults read it.
+                VRRuntime.EnableVR();
+
+                // The OpenXR hosts need SDL3. Remembered if it wasn't the user's choice, so leaving VR mode goes back to theirs.
+                if (Environment.GetEnvironmentVariable("OSU_SDL3") != "1")
+                {
+                    Environment.SetEnvironmentVariable("OSU_SDL3", "1");
+                    Environment.SetEnvironmentVariable(DesktopVRModeControl.FORCED_SDL3_VARIABLE, "1");
+                }
+            }
+
             foreach (string arg in args)
             {
                 string[] split = arg.Split('=');
@@ -401,6 +432,9 @@ namespace osu.Desktop
 
                 switch (key)
                 {
+                    case DesktopVRModeControl.VR_ARGUMENT:
+                        break;
+
                     case "--tournament":
                         tournamentClient = true;
                         break;
@@ -418,20 +452,23 @@ namespace osu.Desktop
             }
 
             string storageFolder = resolveDefaultStorageFolder();
-            string frameworkIni = Path.Combine(storageFolder, "framework.ini");
-            string? configuredRenderer = readConfiguredRenderer(frameworkIni);
 
-            FileStream? vulkanSessionMarker = beginVulkanSessionRecovery(storageFolder, ref configuredRenderer);
+            FileStream? vulkanSessionMarker = beginVulkanSessionRecovery(storageFolder);
 
             if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
             {
+                string frameworkIni = Path.Combine(storageFolder, "framework.ini");
+                string? configuredRenderer = readConfiguredRenderer(frameworkIni);
+
                 foreach (string arg in args)
                 {
                     if (arg.StartsWith("--renderer=", StringComparison.OrdinalIgnoreCase))
                         configuredRenderer = arg["--renderer=".Length..].Trim();
                 }
 
-                NovaRendererBootstrap.PrepareRenderer(configuredRenderer);
+                // Torii: in VR on Windows the headset's runtime shares images with the graphics driver's own OpenGL, not with a
+                // translation layer (Zink / DXVK) swapped in for it.
+                NovaRendererBootstrap.PrepareRenderer(vr && OperatingSystem.IsWindows() ? null : configuredRenderer);
             }
 
             var hostOptions = new HostOptions
@@ -442,8 +479,15 @@ namespace osu.Desktop
 
             try
             {
-                using (DesktopGameHost host = Host.GetSuitableDesktopHost(gameName, hostOptions))
+                using (DesktopGameHost host = vr
+                           ? Host.GetOpenXRDesktopHost(gameName, hostOptions, debugDirectory: Path.Combine(storageFolder, "vr-debug"))
+                           : Host.GetSuitableDesktopHost(gameName, hostOptions))
                 {
+                    // Torii: SteamVR can be running without a headset (e.g. a wireless one not connected yet): wait for it, for as long
+                    // as SteamVR is there. The desktop window says so (see VRDesktopView).
+                    if (host is osu.Framework.Platform.OpenXR.IOpenXRHost xrHost)
+                        xrHost.OpenXR.WaitForHeadset = DesktopVRModeControl.IsRuntimeRunning;
+
                     if (!host.IsPrimaryInstance)
                     {
                         if (trySendIPCMessage(host, cwd, args))
@@ -486,6 +530,32 @@ namespace osu.Desktop
             finally
             {
                 finishVulkanSessionIfNeeded(vulkanSessionMarker);
+            }
+        }
+
+        /// <summary>
+        /// Torii: when the game restarted itself (to switch VR mode), waits for the instance being replaced to exit, as two can't run at
+        /// once.
+        /// </summary>
+        private static void waitForReplacedInstance(string[] args)
+        {
+            string? argument = args.FirstOrDefault(a => a.StartsWith(DesktopVRModeControl.WAIT_ARGUMENT, StringComparison.Ordinal));
+
+            if (argument == null || !int.TryParse(argument[DesktopVRModeControl.WAIT_ARGUMENT.Length..], out int processId))
+                return;
+
+            try
+            {
+                using (var process = System.Diagnostics.Process.GetProcessById(processId))
+                    process.WaitForExit(20000);
+            }
+            catch (ArgumentException)
+            {
+                // Already gone.
+            }
+            catch (Exception e)
+            {
+                Logger.Log($"[Torii] Could not wait for the previous instance to exit: {e.Message}");
             }
         }
 
@@ -555,47 +625,5 @@ namespace osu.Desktop
             app.OnAfterUpdateFastCallback(_ => WindowsAssociationManager.UpdateAssociations());
             app.OnBeforeUninstallFastCallback(_ => WindowsAssociationManager.UninstallAssociations());
         }
-
-        [SupportedOSPlatform("windows")]
-        private static unsafe void disableWindowsPowerThrottling()
-        {
-            try
-            {
-                // Opt out of Windows 11 EcoQoS execution-speed throttling and timer-resolution throttling
-                // so laptops / hybrid CPUs keep high-precision timers and full clock speeds during gameplay.
-                const int process_power_throttling = 4;
-                const uint process_power_throttling_current_version = 1;
-                const uint process_power_throttling_execution_speed = 0x1;
-                const uint process_power_throttling_ignore_timer_resolution = 0x4;
-
-                var state = new ProcessPowerThrottlingState
-                {
-                    Version = process_power_throttling_current_version,
-                    ControlMask = process_power_throttling_execution_speed | process_power_throttling_ignore_timer_resolution,
-                    StateMask = 0,
-                };
-
-                setProcessInformation(getCurrentProcess(), process_power_throttling, &state, (uint)sizeof(ProcessPowerThrottlingState));
-            }
-            catch
-            {
-                // Best-effort: older Windows versions may not support ProcessPowerThrottling.
-            }
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct ProcessPowerThrottlingState
-        {
-            public uint Version;
-            public uint ControlMask;
-            public uint StateMask;
-        }
-
-        [DllImport("kernel32.dll", EntryPoint = "GetCurrentProcess")]
-        private static extern IntPtr getCurrentProcess();
-
-        [DllImport("kernel32.dll", EntryPoint = "SetProcessInformation", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern unsafe bool setProcessInformation(IntPtr processHandle, int processInformationClass, void* processInformation, uint processInformationSize);
     }
 }
