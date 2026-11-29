@@ -396,7 +396,6 @@ namespace osu.Game.Skinning
                                     var combo = container.OfType<LegacyDefaultComboCounter>().FirstOrDefault();
                                     var spectatorList = container.OfType<SpectatorList>().FirstOrDefault();
                                     var leaderboard = container.OfType<DrawableGameplayLeaderboard>().FirstOrDefault();
-                                    var legacyLeaderboard = container.OfType<LegacyGameplayLeaderboard>().FirstOrDefault();
                                     var hitError = container.OfType<HitErrorMeter>().FirstOrDefault();
 
                                     Vector2 pos = new Vector2();
@@ -424,13 +423,6 @@ namespace osu.Game.Skinning
                                         leaderboard.X = 10;
                                     }
 
-                                    if (legacyLeaderboard != null)
-                                    {
-                                        legacyLeaderboard.Anchor = Anchor.TopLeft;
-                                        legacyLeaderboard.Origin = Anchor.TopLeft;
-                                        legacyLeaderboard.Position = new Vector2(0, LegacyGameplayLeaderboard.TopFor(containerLookup.Ruleset.ShortName));
-                                    }
-
                                     if (hitError != null)
                                     {
                                         hitError.Anchor = Anchor.BottomCentre;
@@ -443,9 +435,8 @@ namespace osu.Game.Skinning
                                 {
                                     new LegacyDefaultComboCounter(),
                                     new SpectatorList(),
-                                    // stable's scoreboard, when enabled; the default layout is rebuilt for every play.
-                                    LegacyGameplayLeaderboard.CreateDefault(),
-                                    new LegacyBarHitErrorMeter(),
+                                    new DrawableGameplayLeaderboard(),
+                                    new BarHitErrorMeter(),
                                 };
                             }
 
