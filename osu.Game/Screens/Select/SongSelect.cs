@@ -120,6 +120,11 @@ namespace osu.Game.Screens.Select
 
         // torii DARK GLASS: fuente compartida del blur (frost) para los paneles del carousel (solo con glass).
         private PanelBackdrop? panelBackdrop;
+        private bool activePanelBackdropRegistered;
+
+        [Resolved(CanBeNull = true)]
+        private osu.Game.Graphics.Backdrops.IBackdropProvider? backdropProvider { get; set; }
+
         private DependencyContainer dependencies = null!;
 
         protected override IReadOnlyDependencyContainer CreateChildDependencies(IReadOnlyDependencyContainer parent)
@@ -926,6 +931,12 @@ namespace osu.Game.Screens.Select
 
         private void onArrivingAtScreen()
         {
+            if (panelBackdrop != null && !activePanelBackdropRegistered)
+            {
+                activePanelBackdropRegistered = true;
+                backdropProvider?.RegisterActivePanelBackdrop(panelBackdrop);
+            }
+
             modSelectOverlay.Beatmap.BindTo(Beatmap);
             modSelectOverlay.Ruleset.BindTo(Ruleset);
             // required due to https://github.com/ppy/osu-framework/issues/3218
@@ -970,6 +981,12 @@ namespace osu.Game.Screens.Select
 
         private void onLeavingScreen()
         {
+            if (activePanelBackdropRegistered && panelBackdrop != null)
+            {
+                activePanelBackdropRegistered = false;
+                backdropProvider?.UnregisterActivePanelBackdrop(panelBackdrop);
+            }
+
             // torii: soltar el letterbox legacy asi el resto del juego no queda achicado.
             (game as OsuGame)?.SetLegacyScreenAspectLock(null);
             restoreBackground();
@@ -1638,6 +1655,12 @@ namespace osu.Game.Screens.Select
 
         protected override void Dispose(bool isDisposing)
         {
+            if (activePanelBackdropRegistered && panelBackdrop != null)
+            {
+                activePanelBackdropRegistered = false;
+                backdropProvider?.UnregisterActivePanelBackdrop(panelBackdrop);
+            }
+
             if (skinSource is not null)
                 skinSource.SourceChanged -= onSkinChangedWhileLegacy;
 
