@@ -327,6 +327,8 @@ namespace osu.Game.Configuration
             // Torii: cuanta CPU usa el recalculo de star rating de fondo. default gentil (lazer) asi si el
             // popup de arranque se cierra/falla, no se come la maquina. el popup la guarda como preferencia.
             SetDefault(OsuSetting.ToriiDifficultyRecalcMode, ToriiDifficultyRecalcMode.LazerDefault);
+            SetDefault(OsuSetting.ToriiStarRatingPerformanceMode, StarRatingCalculationPerformanceMode.Balanced);
+            SetDefault(OsuSetting.ToriiStarRatingCustomThreads, 1, 1, Math.Max(1, Environment.ProcessorCount));
 
             // torii nova: marca de una sola vez para el reset del renderer. la Nova vieja forzaba
             // Renderer=Deferred en el framework.ini; al migrar a toriirefresh (misma data dir) ese
@@ -854,6 +856,8 @@ namespace osu.Game.Configuration
         UseV2ResultsScreen,
         ToriiResultsNoticeSeen,
         ToriiDifficultyRecalcMode,
+        ToriiStarRatingPerformanceMode,
+        ToriiStarRatingCustomThreads,
         ToriiAppliedDifficultyVersions,
         ToriiSeenRealmDifficultyVersions,
 

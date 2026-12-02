@@ -18,6 +18,7 @@ using osu.Game.Graphics;
 using osu.Game.Graphics.Sprites;
 using osu.Game.Graphics.UserInterface;
 using osu.Game.Rulesets;
+using osu.Game.Rulesets.Mods;
 using osuTK;
 
 namespace osu.Game.Screens.Select
@@ -50,6 +51,12 @@ namespace osu.Game.Screens.Select
 
             [Resolved]
             private RulesetStore rulesets { get; set; } = null!;
+
+            [Resolved(CanBeNull = true)]
+            private BeatmapDifficultyCache? difficultyCache { get; set; }
+
+            [Resolved(CanBeNull = true)]
+            private IBindable<IReadOnlyList<Mod>>? mods { get; set; }
 
             private FillFlowContainer flow = null!;
             private SpriteIcon icon = null!;
@@ -105,6 +112,7 @@ namespace osu.Game.Screens.Select
 
                 BeatmapSet.BindValueChanged(_ => updateBeatmapSet());
                 VisibleBeatmaps.BindValueChanged(_ => updateBeatmapSet());
+                mods?.BindValueChanged(_ => updateBeatmapSet());
                 showConvertedBeatmaps.BindValueChanged(_ => updateBeatmapSet(), true);
                 Expanded.BindValueChanged(_ => updateEnabled());
                 scopedBeatmapSet.BindValueChanged(_ => updateEnabled(), true);
@@ -153,8 +161,15 @@ namespace osu.Game.Screens.Select
                     int overflowHidden = 0;
                     bool? lastBeatmapVisible = null;
 
-                    foreach (var beatmap in rulesetGrouping.OrderBy(beatmap => beatmap.StarRating))
+                    double getEffectiveStars(BeatmapInfo b)
+                        => difficultyCache?.GetEffectiveStarRating(b, ruleset.Value, mods?.Value) ?? b.StarRating;
+
+                    foreach (var entry in rulesetGrouping.Select(b => (Beatmap: b, Stars: getEffectiveStars(b)))
+                                                         .OrderBy(x => x.Stars)
+                                                         .ThenBy(x => x.Beatmap.StarRating)
+                                                         .ThenBy(x => x.Beatmap.ID))
                     {
+                        var beatmap = entry.Beatmap;
                         bool visible = VisibleBeatmaps.Value?.Contains(beatmap) != false;
 
                         if ((visible && showVisible) || (!visible && showHidden))
@@ -166,7 +181,7 @@ namespace osu.Game.Screens.Select
                                 Alpha = visible ? 1 : 0.5f,
                                 Anchor = Anchor.CentreLeft,
                                 Origin = Anchor.CentreLeft,
-                                Colour = colours.ForStarDifficulty(beatmap.StarRating),
+                                Colour = colours.ForStarDifficulty(entry.Stars),
                                 Margin = new MarginPadding { Left = lastBeatmapVisible != null && lastBeatmapVisible != visible ? 1 : 0 }
                             };
                             flow.Add(circle);

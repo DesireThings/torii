@@ -23,6 +23,13 @@ namespace osu.Game.Screens.Select
         /// </summary>
         public BeatmapDifficultyCache? DifficultyCache { get; set; }
 
+        /// <summary>
+        /// When set, provides the effective star rating lookup shared by every filter of one operation (see <see cref="BeatmapCarouselFilterSorting.GetOperationStarRatingLookup"/>),
+        /// so star rating filters, sorting and grouping all use the same value for a beatmap, and that value is kept for checking later corrections.
+        /// Otherwise, a lookup is created for each run.
+        /// </summary>
+        internal Func<FilterCriteria, CancellationToken, Func<BeatmapInfo, double>>? GetOperationStarRatingLookup { get; set; }
+
         public BeatmapCarouselFilterMatching(Func<FilterCriteria> getCriteria)
         {
             this.getCriteria = getCriteria;
@@ -32,15 +39,16 @@ namespace osu.Game.Screens.Select
         {
             var criteria = getCriteria();
 
-            return matchItems(items, criteria).ToList();
+            return matchItems(items, criteria, cancellationToken).ToList();
         }, cancellationToken).ConfigureAwait(false);
 
-        private IEnumerable<CarouselItem> matchItems(IEnumerable<CarouselItem> items, FilterCriteria criteria)
+        private IEnumerable<CarouselItem> matchItems(IEnumerable<CarouselItem> items, FilterCriteria criteria, CancellationToken cancellationToken)
         {
             int countMatching = 0;
 
-            // Created once per run, so the mods are prepared once rather than for every beatmap.
-            var getEffectiveStarRating = criteria.CreateEffectiveStarRatingLookup(DifficultyCache);
+            // Created once per run (or shared by the operation), so the mods are prepared once rather than for every beatmap.
+            // Star ratings are only looked up for beatmaps which reach the star rating checks, including ones those checks then exclude.
+            var getEffectiveStarRating = GetOperationStarRatingLookup?.Invoke(criteria, cancellationToken) ?? criteria.CreateEffectiveStarRatingLookup(DifficultyCache);
 
             foreach (var item in items)
             {
@@ -89,12 +97,6 @@ namespace osu.Game.Screens.Select
 
             if (!match) return false;
 
-            // Star rating filters match against the star rating adjusted for the currently selected mods.
-            double starRating = criteria.StarDifficulty.HasFilter || criteria.UserStarDifficulty.HasFilter
-                ? getEffectiveStarRating(beatmap)
-                : beatmap.StarRating;
-
-            match &= !criteria.StarDifficulty.HasFilter || criteria.StarDifficulty.IsInRange(starRating.FloorToDecimalDigits(2));
             match &= !criteria.ApproachRate.HasFilter || criteria.ApproachRate.IsInRange(beatmap.Difficulty.ApproachRate);
             match &= !criteria.DrainRate.HasFilter || criteria.DrainRate.IsInRange(beatmap.Difficulty.DrainRate);
             match &= !criteria.CircleSize.HasFilter || criteria.CircleSize.IsInRange(beatmap.Difficulty.CircleSize);
@@ -108,6 +110,16 @@ namespace osu.Game.Screens.Select
             match &= !criteria.BeatDivisor.HasFilter || criteria.BeatDivisor.IsInRange(beatmap.BeatDivisor);
             match &= !criteria.OnlineStatus.HasFilter || criteria.OnlineStatus.IsInRange(beatmap.Status);
 
+            if (!match) return false;
+
+            // These built-in numeric checks do not depend on effective stars. A rejected map
+            // must not enter the operation's star memo solely because matching examined it.
+            // Star rating filters match against the star rating adjusted for the currently selected mods.
+            double starRating = criteria.StarDifficulty.HasFilter || criteria.UserStarDifficulty.HasFilter
+                ? getEffectiveStarRating(beatmap)
+                : beatmap.StarRating;
+
+            match &= !criteria.StarDifficulty.HasFilter || criteria.StarDifficulty.IsInRange(starRating.FloorToDecimalDigits(2));
             if (!match) return false;
 
             match &= !criteria.Creator.HasFilter || criteria.Creator.Matches(beatmap.Metadata.Author.Username);

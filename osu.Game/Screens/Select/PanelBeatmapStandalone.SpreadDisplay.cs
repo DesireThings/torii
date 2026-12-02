@@ -2,6 +2,7 @@
 // See the LICENCE file in the repository root for full licence text.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using osu.Framework.Allocation;
 using osu.Framework.Bindables;
@@ -16,6 +17,7 @@ using osu.Game.Graphics;
 using osu.Game.Graphics.Sprites;
 using osu.Game.Graphics.UserInterface;
 using osu.Game.Rulesets;
+using osu.Game.Rulesets.Mods;
 using osuTK;
 
 namespace osu.Game.Screens.Select
@@ -43,6 +45,12 @@ namespace osu.Game.Screens.Select
 
             [Resolved]
             private OsuColour colours { get; set; } = null!;
+
+            [Resolved(CanBeNull = true)]
+            private BeatmapDifficultyCache? difficultyCache { get; set; }
+
+            [Resolved(CanBeNull = true)]
+            private IBindable<IReadOnlyList<Mod>>? mods { get; set; }
 
             private FillFlowContainer preceding = null!;
             public Circle Current { get; private set; } = null!;
@@ -139,6 +147,7 @@ namespace osu.Game.Screens.Select
 
                 Beatmap.BindValueChanged(_ => updateBeatmap());
                 StarDifficulty.BindValueChanged(_ => updateBeatmap());
+                mods?.BindValueChanged(_ => updateBeatmap());
                 showConvertedBeatmaps.BindValueChanged(_ => updateBeatmap());
                 scopedBeatmapSet.BindValueChanged(_ => updateBeatmap(), true);
                 Selected.BindValueChanged(_ => updateEnabled());
@@ -158,15 +167,22 @@ namespace osu.Game.Screens.Select
                 preceding.Clear();
                 succeeding.Clear();
 
-                var otherStarDifficulties = Beatmap.Value.BeatmapSet!.Beatmaps
-                                                   .Except([Beatmap.Value])
-                                                   .Where(b => b.AllowGameplayWithRuleset(ruleset.Value, showConvertedBeatmaps.Value))
-                                                   .OrderBy(b => b.StarRating)
-                                                   .Select(b => b.StarRating)
-                                                   .ToList();
-                this.FadeTo(otherStarDifficulties.Count > 0 ? 1 : 0, transition_duration, Easing.OutQuint);
+                double getEffectiveStars(BeatmapInfo b)
+                    => difficultyCache?.GetEffectiveStarRating(b, ruleset.Value, mods?.Value) ?? b.StarRating;
 
-                if (otherStarDifficulties.Count == 0)
+                double currentStars = StarDifficulty.Value.Stars > 0 ? StarDifficulty.Value.Stars : getEffectiveStars(Beatmap.Value);
+
+                var otherDifficulties = Beatmap.Value.BeatmapSet!.Beatmaps
+                                               .Except([Beatmap.Value])
+                                               .Where(b => b.AllowGameplayWithRuleset(ruleset.Value, showConvertedBeatmaps.Value))
+                                               .Select(b => (Beatmap: b, Stars: getEffectiveStars(b)))
+                                               .OrderBy(x => x.Stars)
+                                               .ThenBy(x => x.Beatmap.StarRating)
+                                               .ThenBy(x => x.Beatmap.ID)
+                                               .ToList();
+                this.FadeTo(otherDifficulties.Count > 0 ? 1 : 0, transition_duration, Easing.OutQuint);
+
+                if (otherDifficulties.Count == 0)
                     return;
 
                 const int max_difficulties_total = 11;
@@ -174,25 +190,32 @@ namespace osu.Game.Screens.Select
                 int startIndex;
                 int endIndex;
 
-                if (otherStarDifficulties.Count <= max_difficulties_total)
+                if (otherDifficulties.Count <= max_difficulties_total)
                 {
                     startIndex = 0;
-                    endIndex = otherStarDifficulties.Count - 1;
+                    endIndex = otherDifficulties.Count - 1;
                 }
                 else
                 {
-                    startIndex = otherStarDifficulties.BinarySearch(StarDifficulty.Value.Stars);
+                    var starList = otherDifficulties.Select(x => x.Stars).ToList();
+                    startIndex = starList.BinarySearch(currentStars);
                     if (startIndex < 0)
                         startIndex = ~startIndex - 1;
 
-                    startIndex = Math.Clamp(startIndex - max_difficulties_total / 2, 0, otherStarDifficulties.Count - 1);
-                    endIndex = Math.Clamp(startIndex + max_difficulties_total, 0, otherStarDifficulties.Count - 1);
+                    startIndex = Math.Clamp(startIndex - max_difficulties_total / 2, 0, otherDifficulties.Count - 1);
+                    endIndex = Math.Clamp(startIndex + max_difficulties_total, 0, otherDifficulties.Count - 1);
                 }
 
                 for (int i = startIndex; i <= endIndex; i++)
                 {
-                    double otherStarDifficulty = otherStarDifficulties[i];
-                    var target = otherStarDifficulty < StarDifficulty.Value.Stars ? preceding : succeeding;
+                    var other = otherDifficulties[i];
+                    int cmp = other.Stars.CompareTo(currentStars);
+                    if (cmp == 0)
+                        cmp = other.Beatmap.StarRating.CompareTo(Beatmap.Value.StarRating);
+                    if (cmp == 0)
+                        cmp = other.Beatmap.ID.CompareTo(Beatmap.Value.ID);
+
+                    var target = cmp < 0 ? preceding : succeeding;
 
                     // Torii: FastCircle draws without masking, so consecutive dots share one draw call.
                     var circle = new FastCircle
@@ -200,13 +223,13 @@ namespace osu.Game.Screens.Select
                         Size = new Vector2(5, 10),
                         Anchor = Anchor.CentreLeft,
                         Origin = Anchor.CentreLeft,
-                        Colour = colours.ForStarDifficulty(otherStarDifficulty)
+                        Colour = colours.ForStarDifficulty(other.Stars)
                     };
                     target.Add(circle);
-                    target.SetLayoutPosition(circle, (float)otherStarDifficulty);
+                    target.SetLayoutPosition(circle, (float)other.Stars);
                 }
 
-                int countNotShown = otherStarDifficulties.Count - (preceding.Count + succeeding.Count);
+                int countNotShown = otherDifficulties.Count - (preceding.Count + succeeding.Count);
                 countText.Alpha = countNotShown > 0 ? 1 : 0;
                 countText.Text = $@"+{countNotShown}";
 
@@ -219,7 +242,7 @@ namespace osu.Game.Screens.Select
                     }
                 }
 
-                if (endIndex < otherStarDifficulties.Count - 1)
+                if (endIndex < otherDifficulties.Count - 1)
                 {
                     for (int i = 0; i < succeeding.Count; ++i)
                     {

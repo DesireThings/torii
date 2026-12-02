@@ -19,6 +19,7 @@ using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Pooling;
 using osu.Framework.Localisation;
+using osu.Framework.Logging;
 using osu.Framework.Threading;
 using osu.Framework.Utils;
 using osu.Game.Beatmaps;
@@ -31,6 +32,7 @@ using osu.Game.Graphics.UserInterface;
 using osu.Game.Online.API;
 using osu.Game.Rulesets;
 using osu.Game.Scoring;
+using osu.Game.Screens.Select.Filter;
 using osu.Game.Utils;
 using osuTK;
 using Realms;
@@ -123,7 +125,8 @@ namespace osu.Game.Screens.Select
             Filters = new ICarouselFilter[]
             {
                 matching = new BeatmapCarouselFilterMatching(() => Criteria!),
-                sorting = new BeatmapCarouselFilterSorting(() => Criteria!),
+                // Each filter operation's star ratings and order only become current once its items are presented (see HandleFilterPresented()).
+                sorting = new BeatmapCarouselFilterSorting(() => Criteria!) { PublishOnCommit = true },
                 grouping = new BeatmapCarouselFilterGrouping
                 {
                     GetCriteria = () => Criteria!,
@@ -133,6 +136,10 @@ namespace osu.Game.Screens.Select
                     IsLegacySongSelect = () => legacySongSelect?.Value == true,
                 }
             };
+
+            // Matching, sorting and grouping of one operation use the same star rating for each beatmap, recorded with that operation's generation.
+            matching.GetOperationStarRatingLookup = sorting.GetOperationStarRatingLookup;
+            grouping.GetOperationStarRatingLookup = sorting.GetOperationStarRatingLookup;
 
             AddInternal(loading = new LoadingLayer());
         }
@@ -147,7 +154,12 @@ namespace osu.Game.Screens.Select
             this.difficultyCache = difficultyCache;
 
             if (difficultyCache != null)
+            {
                 difficultyCache.TrackedDifficultyUpdated += trackedDifficultyUpdated;
+                // Also covers difficulties stored by callers without a tracked bindable, and invalidations.
+                difficultyCache.DifficultiesChanged += difficultiesChanged;
+                difficultyCache.ActiveSweepCompleted += activeSweepCompleted;
+            }
 
             setupPools();
             detachedBeatmaps = beatmapStore.GetBeatmapSets(cancellationToken);
@@ -1019,11 +1031,25 @@ namespace osu.Game.Screens.Select
 
             Criteria = criteria;
 
-            // Exact star ratings are only used for sorting when a mod changes star rating. Otherwise, the stored star rating is used regardless.
-            criteriaUsesExactStarRatings = criteria.Mods != null && ModUtils.FlattenMods(criteria.Mods).Any(StarRatingApproximator.ModAffectsDifficulty);
+            // Exact star ratings are preferred with or without difficulty-altering mods, so any criteria which use effective star ratings can be corrected.
+            criteriaUsesEffectiveStarRatings = usesEffectiveStarRatings(criteria);
 
-            // This filter picks up every exact star rating cached so far, so nothing pending needs a separate re-sort.
-            resetStarRatingResort();
+            if (criteriaUsesEffectiveStarRatings)
+            {
+                // This filter reads every star rating cached so far. Pending corrections are kept rather than discarded, and checked against its own
+                // generation (with the new criteria's key) once it's presented: those it already used, or which none of its filters use, are dropped then,
+                // the rest are still applied. Older criteria can't drop them, as only a presented generation of the current criteria is checked against.
+                pendingStarRatingResort?.Cancel();
+                pendingStarRatingResort = null;
+                pendingPostSweepResort?.Cancel();
+                pendingPostSweepResort = null;
+                pendingPostSweepKey = null;
+
+                if (difficultyCache != null && criteria.Ruleset != null)
+                    difficultyCache.RequestFullLibrarySweep(criteria.Ruleset, criteria.Mods, criteria.AllowConvertedBeatmaps, collectPriorityBeatmapIds());
+            }
+            else
+                clearStarRatingCorrections();
 
             loadingDebounce ??= Scheduler.AddDelayed(() =>
             {
@@ -1057,7 +1083,9 @@ namespace osu.Game.Screens.Select
         #region Re-sorting on exact star ratings
 
         /// <summary>
-        /// How long to wait after the last exact star rating arrives before re-sorting, so arrivals while browsing are batched into one re-sort.
+        /// The longest a star rating correction waits for later ones to batch with, counted from when the first of them arrived. Later arrivals join the batch
+        /// without extending this. Applying a batch also waits until scrolling stops and any filter in flight is presented, and a batch is never applied
+        /// sooner than this after the previous filter was presented, so corrections can't cause back-to-back filters.
         /// </summary>
         public const double STAR_RATING_RESORT_DEBOUNCE = 1000;
 
@@ -1073,85 +1101,347 @@ namespace osu.Game.Screens.Select
 
         private BeatmapDifficultyCache? difficultyCache;
 
-        private bool criteriaUsesExactStarRatings;
+        /// <summary>
+        /// Whether the current criteria order or choose beatmaps by effective star rating, so that a correction to one can change what should be displayed.
+        /// </summary>
+        private bool criteriaUsesEffectiveStarRatings;
 
         /// <summary>
-        /// The latest exact star ratings which differ from the ones used for sorting, waiting for the next re-sort.
+        /// Beatmaps whose effective star rating may differ from the one the displayed items' matching, sorting or grouping used ("dirty" beatmaps).
         /// </summary>
-        private readonly Dictionary<BeatmapInfo, double> pendingStarRatings = new Dictionary<BeatmapInfo, double>();
+        /// <remarks>
+        /// <para>
+        /// Reported star ratings aren't kept, as they may be for other mods than the criteria's (other panels, other callers or a previous mod selection).
+        /// Each beatmap is looked up again with the displayed generation's own criteria and model instead (the same cache key its filters used),
+        /// so a star rating which the filters can't use never differs and can't cause repeated re-sorts, while every later real correction still can.
+        /// </para>
+        /// <para>
+        /// A beatmap is only removed after being checked against the displayed generation of the current criteria, and only if that generation used
+        /// its current star rating (including through a correction absorbed into it), or used none for it at all (so no displayed decision depends on it).
+        /// Starting a filter, or that filter's task completing, removes nothing: the beatmap stays dirty until a presented generation is checked.
+        /// Criteria which don't use effective star ratings clear everything; a later filter with criteria which do reads the cache afresh.
+        /// </para>
+        /// </remarks>
+        private readonly HashSet<BeatmapInfo> starRatingCorrections = new HashSet<BeatmapInfo>();
 
         /// <summary>
-        /// Beatmaps which have already caused a re-sort for the current criteria. Each beatmap causes at most one,
-        /// so a star rating which the sort can't use (and would keep differing) can't cause repeated re-sorts.
+        /// When the oldest beatmap still in <see cref="starRatingCorrections"/> was added. Later additions don't move it.
         /// </summary>
-        private readonly HashSet<BeatmapInfo> starRatingResortedBeatmaps = new HashSet<BeatmapInfo>();
+        private double? firstStarRatingCorrectionTime;
+
+        /// <summary>
+        /// When a filter was last presented.
+        /// </summary>
+        private double lastFilterPresentedTime = double.MinValue;
+
+        /// <summary>
+        /// The most recent filter started for star rating corrections, until its task completes.
+        /// </summary>
+        private Task? starRatingResortTask;
+
+        // Update-thread ownership of correction failure state. A successful newer presentation heals older failures.
+        private long starRatingPresentationEpoch;
+
+        /// <summary>
+        /// Whether star rating corrections may currently not start filters, because the last one they started failed, or presented items had no generation.
+        /// </summary>
+        /// <remarks>
+        /// Nothing is retried automatically. Corrections stay dirty, and the next filter presented with its generation (started for any other reason,
+        /// such as a criteria or beatmap change) ends this and has them checked again.
+        /// </remarks>
+        private bool starRatingResortsSuspended;
 
         private ScheduledDelegate? pendingStarRatingResort;
+        private ScheduledDelegate? pendingPostSweepResort;
+        private ModComboKey? pendingPostSweepKey;
+
+        private bool activeSweepInProgressForCurrentCriteria =>
+            difficultyCache != null
+            && Criteria?.Ruleset != null
+            && difficultyCache.IsActiveSweepRunningFor(Criteria.Ruleset, Criteria.Mods);
+
+        private IReadOnlyList<Guid> collectPriorityBeatmapIds()
+        {
+            var ids = new List<Guid>(32);
+
+            if (CurrentBeatmap != null)
+                ids.Add(CurrentBeatmap.ID);
+
+            foreach (var panel in Scroll.Panels)
+            {
+                if (ids.Count >= 32)
+                    break;
+
+                if (panel is PanelBeatmap or PanelBeatmapStandalone && panel is ICarouselPanel cp && cp.Item?.Model is GroupedBeatmap gb)
+                    ids.Add(gb.Beatmap.ID);
+            }
+
+            return ids;
+        }
 
         private double lastScrollPosition;
         private double lastScrollMovementTime;
 
-        private void trackedDifficultyUpdated(IBeatmapInfo beatmap, StarDifficulty difficulty)
+        /// <summary>
+        /// Whether a filter is running, or has finished and is waiting to be presented. Either way, the sort which will be displayed isn't known yet.
+        /// </summary>
+        private bool filterInFlight => IsFiltering || IsPresentationPending;
+
+        /// <summary>
+        /// Whether the displayed items have their own generation, and it is for the current criteria. Corrections can only be checked against that.
+        /// </summary>
+        private bool displayedGenerationIsCurrent => sorting.HasCurrentGeneration && ReferenceEquals(sorting.CurrentCriteria, Criteria);
+
+        private static bool usesEffectiveStarRatings(FilterCriteria criteria)
+            => criteria.Sort == SortMode.Difficulty
+               || criteria.Group == GroupMode.Difficulty
+               || criteria.StarDifficulty.HasFilter
+               || criteria.UserStarDifficulty.HasFilter
+               // Difficulties within each set are ordered by effective star rating.
+               || BeatmapCarouselFilterGrouping.ShouldGroupBeatmapsTogether(criteria);
+
+        private void trackedDifficultyUpdated(IBeatmapInfo beatmap, StarDifficulty _)
         {
-            // Unsubscribing in Dispose() can race with this being invoked from the update thread.
-            if (IsDisposed || !criteriaUsesExactStarRatings || beatmap is not BeatmapInfo beatmapInfo)
-                return;
-
-            if (starRatingResortedBeatmaps.Contains(beatmapInfo))
-                return;
-
-            // While filtering, the star ratings being sorted by aren't known yet, so keep this to be checked once the filter completes.
-            if (!IsFiltering && !differsFromSortedStarRating(beatmapInfo, difficulty.Stars))
-                return;
-
-            pendingStarRatings[beatmapInfo] = difficulty.Stars;
-
-            pendingStarRatingResort?.Cancel();
-            pendingStarRatingResort = Scheduler.AddDelayed(resortForExactStarRatings, STAR_RATING_RESORT_DEBOUNCE);
+            if (beatmap is BeatmapInfo beatmapInfo)
+                starRatingMayHaveChanged(beatmapInfo);
         }
 
-        private void resortForExactStarRatings()
+        private void difficultiesChanged(IReadOnlyCollection<BeatmapInfo> beatmaps)
         {
-            pendingStarRatingResort = null;
-
-            // Moving panels while the user is scrolling is disorienting, so wait until scrolling stops.
-            // A filter which is already running may also use the new star ratings itself, which is checked below once it completes.
-            if (IsFiltering || Scroll.IsUserDragging || Time.Current - lastScrollMovementTime < star_rating_resort_scroll_idle_time)
-            {
-                pendingStarRatingResort = Scheduler.AddDelayed(resortForExactStarRatings, star_rating_resort_retry_delay);
-                return;
-            }
-
-            bool resortRequired = false;
-
-            foreach (var (beatmap, stars) in pendingStarRatings)
-            {
-                // Check again against the most recent sort, which may have already used this star rating.
-                if (differsFromSortedStarRating(beatmap, stars) && starRatingResortedBeatmaps.Add(beatmap))
-                    resortRequired = true;
-            }
-
-            pendingStarRatings.Clear();
-
-            if (resortRequired)
-                FilterAsync();
+            foreach (var beatmap in beatmaps)
+                starRatingMayHaveChanged(beatmap);
         }
 
         /// <summary>
-        /// Whether a star rating would be displayed differently to the one the beatmap was sorted by (see <see cref="FormatUtils.FormatStarRating"/>).
-        /// Beatmaps whose star rating wasn't used by the most recent sort never differ.
+        /// Notes that a beatmap's star rating may have changed for some ruleset and mods. Only used to identify the beatmap.
         /// </summary>
-        private bool differsFromSortedStarRating(BeatmapInfo beatmap, double stars)
-            => sorting.LastEffectiveStarRatings.TryGetValue(beatmap, out double sortedStars)
-               && stars.FloorToDecimalDigits(2) != sortedStars.FloorToDecimalDigits(2);
+        private void starRatingMayHaveChanged(BeatmapInfo beatmap)
+        {
+            // Unsubscribing in Dispose() can race with this being invoked from the update thread.
+            if (IsDisposed || !criteriaUsesEffectiveStarRatings)
+                return;
 
-        private void resetStarRatingResort()
+            // Zero-cascade UI policy: while a full-library sweep is running for the active criteria,
+            // individual panel bindables still update in place, and one final atomic re-sort runs when the sweep finishes.
+            if (activeSweepInProgressForCurrentCriteria)
+                return;
+
+            // While a filter is in flight (or the displayed items have no generation for the current criteria), the values the displayed items will be
+            // decided by aren't known yet, so keep this to be checked once they are.
+            if (!filterInFlight && displayedGenerationIsCurrent && !starRatingDiffersFromDisplayedGeneration(beatmap))
+                return;
+
+            // Already dirty. Its latest star rating is looked up when checked, and the batch's deadline doesn't move.
+            if (!starRatingCorrections.Add(beatmap))
+                return;
+
+            firstStarRatingCorrectionTime ??= Time.Current;
+            scheduleStarRatingResort();
+        }
+
+        private void scheduleStarRatingResort()
+        {
+            if (pendingStarRatingResort != null || firstStarRatingCorrectionTime == null)
+                return;
+
+            double due = Math.Max(firstStarRatingCorrectionTime.Value, lastFilterPresentedTime) + STAR_RATING_RESORT_DEBOUNCE;
+            pendingStarRatingResort = Scheduler.AddDelayed(resortForStarRatingCorrections, Math.Max(0, due - Time.Current));
+        }
+
+        private void resortForStarRatingCorrections()
+        {
+            pendingStarRatingResort = null;
+
+            if (activeSweepInProgressForCurrentCriteria)
+                return;
+
+            // A faulted task may have completed before its scheduled observation callback runs.
+            // Observe it before this timer can authorise another correction filter.
+            if (starRatingResortTask != null)
+            {
+                // Do not allow completion between this check and filterInFlight to authorise a new attempt.
+                if (!starRatingResortTask.IsCompleted)
+                    return;
+
+                observeStarRatingResortCompletion(starRatingResortTask, starRatingPresentationEpoch);
+            }
+
+            // A filter in flight may already use these star ratings. They're checked against its generation once it's presented, which reschedules this.
+            // If it's never presented, they stay dirty until a filter is (see starRatingResortsSuspended): nothing polls in the meantime.
+            if (filterInFlight)
+                return;
+
+            // Moving panels while the user is scrolling is disorienting, so wait until scrolling stops.
+            if (Scroll.IsUserDragging || Time.Current - lastScrollMovementTime < star_rating_resort_scroll_idle_time)
+            {
+                pendingStarRatingResort = Scheduler.AddDelayed(resortForStarRatingCorrections, star_rating_resort_retry_delay);
+                return;
+            }
+
+            // Nothing can be checked without the displayed items' own generation for the current criteria. Everything stays dirty for the next presented
+            // filter, which reschedules this.
+            if (!displayedGenerationIsCurrent)
+                return;
+
+            // Checked against the displayed generation of the current criteria: those which no longer differ are incorporated, or not used by it.
+            starRatingCorrections.RemoveWhere(b => !starRatingDiffersFromDisplayedGeneration(b));
+
+            if (starRatingCorrections.Count == 0)
+            {
+                firstStarRatingCorrectionTime = null;
+                return;
+            }
+
+            // A new number does not necessarily mean a different order. Avoid a full matching/grouping/panel rebuild
+            // when the displayed order is still correct. This changes the displayed generation, so they're checked against it again afterwards.
+            if (sorting.TryRefreshStarRatingsWithoutResort(starRatingCorrections.ToArray()))
+            {
+                starRatingCorrections.RemoveWhere(b => !starRatingDiffersFromDisplayedGeneration(b));
+
+                if (starRatingCorrections.Count == 0)
+                {
+                    firstStarRatingCorrectionTime = null;
+                    return;
+                }
+
+                // Not expected (the cache changed again in between, or a correction the shortcut couldn't place). Rather than retrying the shortcut,
+                // use one full filter below.
+            }
+
+            if (starRatingResortsSuspended)
+                return;
+
+            // The filter reads every star rating cached so far, for matching, sorting and grouping alike. The corrections stay dirty until its generation
+            // (or a later one) is presented and checked. If it's superseded, the replacement's generation is checked instead.
+            var task = FilterAsync();
+            starRatingResortTask = task;
+            long epoch = starRatingPresentationEpoch;
+
+            task.ContinueWith(t =>
+            {
+                // Observe exceptions even if a successful presentation makes this callback obsolete.
+                if (t.IsFaulted)
+                    Logger.Error(t.Exception!, $"{nameof(BeatmapCarousel)}: a filter for star rating corrections failed. Pending corrections are kept until a successful filter presentation.");
+
+                Schedule(() => observeStarRatingResortCompletion(t, epoch));
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+
+        private void observeStarRatingResortCompletion(Task task, long epoch)
+        {
+            if (IsDisposed || !task.IsCompleted || starRatingResortTask != task || starRatingPresentationEpoch != epoch)
+                return;
+
+            starRatingResortTask = null;
+
+            if (task.IsFaulted)
+                starRatingResortsSuspended = true;
+        }
+
+        /// <summary>
+        /// Whether a beatmap's star rating for the displayed generation's criteria has changed from the one that generation's filters used.
+        /// Only call when <see cref="displayedGenerationIsCurrent"/>.
+        /// </summary>
+        /// <remarks>
+        /// Compared at display precision (see <see cref="FormatUtils.FormatStarRating"/>), which is also the precision star rating search filters
+        /// and difficulty groups decide at. The user's star range compares unrounded star ratings, so it's compared exactly then.
+        /// Beatmaps whose star rating no filter of the displayed generation used never differ, as no displayed decision depends on them.
+        /// </remarks>
+        private bool starRatingDiffersFromDisplayedGeneration(BeatmapInfo beatmap)
+        {
+            if (!sorting.TryGetSortedAndCurrentStarRating(beatmap, out double usedStars, out double currentStars))
+                return false;
+
+            // Equals() rather than !=, so an unusable (NaN) star rating which can't change doesn't count as differing every time.
+            if (Criteria?.UserStarDifficulty.HasFilter == true)
+                return !currentStars.Equals(usedStars);
+
+            return !currentStars.FloorToDecimalDigits(2).Equals(usedStars.FloorToDecimalDigits(2));
+        }
+
+        protected override void HandleFilterPresented(CancellationToken filterToken)
+        {
+            base.HandleFilterPresented(filterToken);
+
+            lastFilterPresentedTime = Time.Current;
+
+            // The presented items and the star ratings their own operation's filters used become current together.
+            if (sorting.CommitGeneration(filterToken))
+            {
+                starRatingPresentationEpoch++;
+                starRatingResortTask = null;
+                starRatingResortsSuspended = false;
+            }
+            else
+            {
+                // Not expected, as every presented operation sorts under its own token. The displayed items then have no star ratings to check
+                // corrections against, so nothing is treated as reconciled and nothing is retried: corrections stay dirty until a filter is presented
+                // with its generation.
+                starRatingResortsSuspended = true;
+                Logger.Log($"{nameof(BeatmapCarousel)}: presented items had no star rating generation; star rating corrections wait for the next filter.");
+            }
+
+            // Corrections which were dirty before or during filtering are now checked against the presented generation.
+            pendingStarRatingResort?.Cancel();
+            pendingStarRatingResort = null;
+            scheduleStarRatingResort();
+        }
+
+        private void activeSweepCompleted(ModComboKey completedKey)
+        {
+            if (IsDisposed || !criteriaUsesEffectiveStarRatings || Criteria?.Ruleset == null)
+                return;
+
+            if (ModStarRatingKey.Build(Criteria.Ruleset, Criteria.Mods) != completedKey)
+                return;
+
+            pendingStarRatingResort?.Cancel();
+            pendingStarRatingResort = null;
+            starRatingCorrections.Clear();
+            firstStarRatingCorrectionTime = null;
+
+            pendingPostSweepResort?.Cancel();
+            pendingPostSweepResort = null;
+            pendingPostSweepKey = completedKey;
+            tryExecutePostSweepResort();
+        }
+
+        private void tryExecutePostSweepResort()
+        {
+            pendingPostSweepResort = null;
+
+            if (IsDisposed || pendingPostSweepKey == null || !criteriaUsesEffectiveStarRatings || Criteria?.Ruleset == null)
+            {
+                pendingPostSweepKey = null;
+                return;
+            }
+
+            if (ModStarRatingKey.Build(Criteria.Ruleset, Criteria.Mods) != pendingPostSweepKey.Value)
+            {
+                pendingPostSweepKey = null;
+                return;
+            }
+
+            if (filterInFlight || Scroll.IsUserDragging || Time.Current - lastScrollMovementTime < star_rating_resort_scroll_idle_time)
+            {
+                pendingPostSweepResort = Scheduler.AddDelayed(tryExecutePostSweepResort, star_rating_resort_retry_delay);
+                return;
+            }
+
+            pendingPostSweepKey = null;
+            FilterAsync();
+        }
+
+        private void clearStarRatingCorrections()
         {
             pendingStarRatingResort?.Cancel();
             pendingStarRatingResort = null;
+            pendingPostSweepResort?.Cancel();
+            pendingPostSweepResort = null;
+            pendingPostSweepKey = null;
 
-            pendingStarRatings.Clear();
-            starRatingResortedBeatmaps.Clear();
+            starRatingCorrections.Clear();
+            firstStarRatingCorrectionTime = null;
         }
 
         protected override void Dispose(bool isDisposing)
@@ -1159,7 +1449,16 @@ namespace osu.Game.Screens.Select
             base.Dispose(isDisposing);
 
             if (difficultyCache != null)
+            {
                 difficultyCache.TrackedDifficultyUpdated -= trackedDifficultyUpdated;
+                difficultyCache.DifficultiesChanged -= difficultiesChanged;
+                difficultyCache.ActiveSweepCompleted -= activeSweepCompleted;
+            }
+
+            // Corrections are only touched on the update thread, so they're left as-is. Only make sure nothing runs for them any more.
+            // A scheduled task continuation checks IsDisposed itself.
+            pendingStarRatingResort?.Cancel();
+            pendingPostSweepResort?.Cancel();
         }
 
         #endregion

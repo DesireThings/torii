@@ -68,6 +68,13 @@ namespace osu.Game.Screens.Select
         public BeatmapDifficultyCache? DifficultyCache { get; set; }
 
         /// <summary>
+        /// When set, provides the effective star rating lookup shared by every filter of one operation (see <see cref="BeatmapCarouselFilterSorting.GetOperationStarRatingLookup"/>),
+        /// so difficulty groups use the same star rating the operation sorted and matched by, and that value is kept for checking later corrections.
+        /// Otherwise, a lookup is created for each run.
+        /// </summary>
+        internal Func<FilterCriteria, CancellationToken, Func<BeatmapInfo, double>>? GetOperationStarRatingLookup { get; set; }
+
+        /// <summary>
         /// Whether the legacy song select appearance is active. Legacy song select displays individual
         /// difficulties directly, without the modern beatmap set panel.
         /// </summary>
@@ -91,7 +98,7 @@ namespace osu.Game.Screens.Select
 
                 var newSetLeaders = new HashSet<CarouselItem>();
 
-                var groups = getGroups((List<CarouselItem>)items, criteria);
+                var groups = getGroups((List<CarouselItem>)items, criteria, cancellationToken);
                 int displayedBeatmapsCount = 0;
 
                 foreach (var (group, itemsInGroup) in groups)
@@ -203,7 +210,7 @@ namespace osu.Game.Screens.Select
             return true;
         }
 
-        private List<GroupMapping> getGroups(List<CarouselItem> items, FilterCriteria criteria)
+        private List<GroupMapping> getGroups(List<CarouselItem> items, FilterCriteria criteria, CancellationToken cancellationToken)
         {
             switch (criteria.Group)
             {
@@ -244,7 +251,7 @@ namespace osu.Game.Screens.Select
 
                 case GroupMode.Difficulty:
                 {
-                    var getEffectiveStarRating = criteria.CreateEffectiveStarRatingLookup(DifficultyCache);
+                    var getEffectiveStarRating = GetOperationStarRatingLookup?.Invoke(criteria, cancellationToken) ?? criteria.CreateEffectiveStarRatingLookup(DifficultyCache);
                     return getGroupsBy(b => defineGroupByStars(getEffectiveStarRating(b)), items);
                 }
 

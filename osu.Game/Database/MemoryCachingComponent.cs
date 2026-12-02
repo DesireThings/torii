@@ -56,9 +56,25 @@ namespace osu.Game.Database
             {
                 cache[lookup] = computed;
                 statistics.Value.Usage = cache.Count;
+
+                OnValueStored(lookup, computed);
             }
 
             return computed;
+        }
+
+        /// <summary>
+        /// Called after a computed value was stored, at which point <see cref="CheckExists"/> finds it for the same lookup.
+        /// Not called for cache hits, or for values which weren't stored (see <see cref="CacheNullValues"/>).
+        /// </summary>
+        /// <remarks>
+        /// Called on whichever thread completed the computation, before the value is returned to the caller which requested it.
+        /// Implementations must be quick and must not throw, as they run as part of <see cref="GetAsync"/>. Does nothing by default.
+        /// </remarks>
+        /// <param name="lookup">The lookup the value was stored for.</param>
+        /// <param name="value">The stored value.</param>
+        protected virtual void OnValueStored(TLookup lookup, TValue? value)
+        {
         }
 
         /// <summary>

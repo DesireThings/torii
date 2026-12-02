@@ -73,6 +73,12 @@ namespace osu.Game.Graphics.Carousel
         public bool IsFiltering => !filterTask.IsCompleted;
 
         /// <summary>
+        /// Whether a filter operation has finished but its results are still waiting to be presented on the update thread.
+        /// <see cref="IsFiltering"/> is already <c>false</c> at this point, but the displayed items haven't changed yet.
+        /// </summary>
+        protected bool IsPresentationPending => Volatile.Read(ref pendingPresentations) > 0;
+
+        /// <summary>
         /// Whether absolute scrolling is currently triggered.
         /// </summary>
         public bool AbsoluteScrolling => Scroll.AbsoluteScrolling;
@@ -236,6 +242,15 @@ namespace osu.Game.Graphics.Carousel
         }
 
         /// <summary>
+        /// Called on the update thread when a filter operation's results become the displayed items, before <see cref="HandleFilterCompleted"/>.
+        /// Only the most recently started filter operation is ever presented.
+        /// </summary>
+        /// <param name="filterToken">The cancellation token which was passed to each <see cref="ICarouselFilter"/> of the presented operation.</param>
+        protected virtual void HandleFilterPresented(CancellationToken filterToken)
+        {
+        }
+
+        /// <summary>
         /// Check whether two models are the same for display purposes.
         /// </summary>
         protected virtual bool CheckModelEquality(object? x, object? y) => ReferenceEquals(x, y);
@@ -351,6 +366,11 @@ namespace osu.Game.Graphics.Carousel
         private CancellationTokenSource cancellationSource = new CancellationTokenSource();
 
         /// <summary>
+        /// The number of finished filter operations whose presentation is scheduled but hasn't run yet.
+        /// </summary>
+        private int pendingPresentations;
+
+        /// <summary>
         /// For background re-filters, ensure we wait for the previous filter operation to complete before starting another.
         /// This avoids the carousel never updating its display in high churn scenarios.
         /// </summary>
@@ -397,11 +417,25 @@ namespace osu.Game.Graphics.Carousel
             if (cts.Token.IsCancellationRequested)
                 return Enumerable.Empty<CarouselItem>();
 
+            Interlocked.Increment(ref pendingPresentations);
+
             Schedule(() =>
             {
+                Interlocked.Decrement(ref pendingPresentations);
+
+                // A newer filter operation may have started after this one finished but before this runs.
+                // Only the newest operation is presented, so a superseded result can never replace (or be described as) the displayed items.
+                if (cts.Token.IsCancellationRequested)
+                {
+                    log("Not presented, a newer filter operation has started");
+                    return;
+                }
+
                 log("Items ready for display");
                 carouselItems = items;
                 displayedRange = null;
+
+                HandleFilterPresented(cts.Token);
 
                 if (!filterReusesPanels.IsValid)
                 {
@@ -1003,7 +1037,8 @@ namespace osu.Game.Graphics.Carousel
                 c.Expanded.Value = c.Item.IsExpanded;
             }
 
-            if (!filterAfterItemsChanged.IsValid && !IsFiltering)
+            // Also wait for the previous result to be presented, as starting a new operation now would discard it.
+            if (!filterAfterItemsChanged.IsValid && !IsFiltering && !IsPresentationPending)
                 FilterAsync();
         }
 

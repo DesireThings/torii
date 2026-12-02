@@ -48,6 +48,7 @@ namespace osu.Game.Screens.Select
         private DifficultyRangeSlider difficultyRangeSlider = null!;
         private ShearedDropdown<SortMode> sortDropdown = null!;
         private ShearedDropdown<GroupModeDropdownItem> groupDropdown = null!;
+        private ModStarRatingStatusPill modStarRatingStatusPill = null!;
         private readonly Bindable<string> configCollectionFilter = new Bindable<string>();
 
         /// <summary>
@@ -184,6 +185,7 @@ namespace osu.Game.Screens.Select
                                         new Dimension(maxSize: 180),
                                         new Dimension(GridSizeMode.Absolute, 5),
                                         new Dimension(),
+                                        new Dimension(GridSizeMode.Absolute, 5),
                                         new Dimension(GridSizeMode.AutoSize),
                                     },
                                     Content = new[]
@@ -204,6 +206,12 @@ namespace osu.Game.Screens.Select
                                             new CollectionDropdown
                                             {
                                                 RelativeSizeAxes = Axes.X,
+                                            },
+                                            Empty(),
+                                            modStarRatingStatusPill = new ModStarRatingStatusPill
+                                            {
+                                                Anchor = Anchor.CentreRight,
+                                                Origin = Anchor.CentreRight,
                                             },
                                         }
                                     }
@@ -251,7 +259,9 @@ namespace osu.Game.Screens.Select
 
                 // Sorting, grouping and star rating filters use mod-adjusted star ratings,
                 // so ordering, group membership or matches may change when difficulty-altering mods are toggled.
-                bool difficultyCriteriaMayChange = difficultyCriteriaActive && difficultyModsChanged(m.OldValue, m.NewValue);
+                // They also prefer exact star ratings, which are cached per full mod list (see criteriaModsMatchSelectedMods()).
+                bool difficultyCriteriaMayChange = difficultyCriteriaActive
+                                                   && (difficultyModsChanged(m.OldValue, m.NewValue) || !criteriaModsMatchSelectedMods());
 
                 if (rulesetCriteria?.FilterMayChangeFromMods(currentCriteria, m) == true || difficultyCriteriaMayChange)
                     updateCriteria();
@@ -376,19 +386,34 @@ namespace osu.Game.Screens.Select
         private static bool difficultyModsChanged(IReadOnlyList<Mod> oldMods, IReadOnlyList<Mod> newMods) =>
             ModUtils.FlattenMods(oldMods.Except(newMods).Concat(newMods.Except(oldMods))).Any(StarRatingApproximator.ModAffectsDifficulty);
 
+        /// <summary>
+        /// Whether the current criteria's mods equal the selected mods, including their settings.
+        /// </summary>
+        /// <remarks>
+        /// Exact star ratings are cached per beatmap, ruleset and full mod list (including mods which don't change star rating, like No Fail),
+        /// and panels display the ones for the selected mods. Criteria with any other mods can't find those, and would keep sorting, grouping
+        /// and filtering by different star ratings than the ones displayed.
+        /// </remarks>
+        private bool criteriaModsMatchSelectedMods() => (currentCriteria.Mods ?? Array.Empty<Mod>()).SequenceEqual(mods.Value);
+
         private void trackModSettings(IReadOnlyList<Mod> currentMods)
         {
             modSettingChangeTracker?.Dispose();
             modSettingChangeTracker = new ModSettingChangeTracker(currentMods);
-            modSettingChangeTracker.SettingChanged += mod =>
+            modSettingChangeTracker.SettingChanged += _ =>
             {
                 // Variant grouping also reads mods, but is invariant to rate and other setting changes today, so it isn't checked here.
-                if (!StarRatingApproximator.ModAffectsDifficulty(mod) || !difficultyCriteriaActive)
+                // Any mod's settings are part of the exact star rating lookup though, so they're checked for every mod (see criteriaModsMatchSelectedMods()).
+                if (!difficultyCriteriaActive)
                     return;
 
                 // Settings can change very often (e.g. when dragging a rate slider), so debounce re-filtering.
                 debouncedModSettingsChange?.Cancel();
-                debouncedModSettingsChange = Scheduler.AddDelayed(() => updateCriteria(), 100);
+                debouncedModSettingsChange = Scheduler.AddDelayed(() =>
+                {
+                    if (!criteriaModsMatchSelectedMods())
+                        updateCriteria();
+                }, 100);
             };
         }
 
@@ -467,6 +492,7 @@ namespace osu.Game.Screens.Select
             debouncedModSettingsChange?.Cancel();
 
             currentCriteria = CreateCriteria();
+            modStarRatingStatusPill.UpdateCriteria(currentCriteria);
             CriteriaChanged?.Invoke(currentCriteria);
         }
 

@@ -38,6 +38,7 @@ namespace osu.Game.Overlays.Settings.Sections
             Add(new ToriiAuraSettings());
             Add(new ToriiServerSettings());
             Add(new ToriiBriefingSettings());
+            Add(new ToriiStarRatingSettings());
             Add(new ToriiStorageSettings());
 
             // subsecciones torii por-ruleset: cada ruleset puede pedir mirrorear prefs relevantes aca

@@ -20,9 +20,10 @@ namespace osu.Game.Overlays.Settings.Sections.Maintenance
         private ButtonEntry resetOffsetsButton = null!;
         private ButtonEntry restoreButton = null!;
         private ButtonEntry undeleteButton = null!;
+        private ButtonEntry clearModStarsButton = null!;
 
         [BackgroundDependencyLoader]
-        private void load(BeatmapManager beatmaps, IDialogOverlay? dialogOverlay)
+        private void load(BeatmapManager beatmaps, BeatmapDifficultyCache? difficultyCache, IDialogOverlay? dialogOverlay)
         {
             Add(CreateItem(deleteBeatmapsButton = new ButtonEntry
             {
@@ -85,7 +86,21 @@ namespace osu.Game.Overlays.Settings.Sections.Maintenance
                         undeleteButton.Enabled.Value = false;
                         Task.Run(beatmaps.UndeleteAll).ContinueWith(_ => Schedule(() => undeleteButton.Enabled.Value = true));
                     }
-                })
+                }),
+                CreateItem(clearModStarsButton = new ButtonEntry
+                {
+                    Caption = @"Clear saved mod star ratings",
+                    Action = () =>
+                    {
+                        dialogOverlay?.Push(new MassDeleteConfirmationDialog(() =>
+                        {
+                            clearModStarsButton.Enabled.Value = false;
+                            Task.Run(() => difficultyCache?.ClearAllIncludingPersisted(deleteDiskFile: true))
+                                .ContinueWith(_ => Schedule(() => clearModStarsButton.Enabled.Value = true));
+                        }, @"saved mod star ratings (torii-mod-stars.bin)"));
+                    },
+                    Dangerous = true,
+                }),
             });
         }
     }

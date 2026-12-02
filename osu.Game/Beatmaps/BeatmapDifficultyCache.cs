@@ -11,19 +11,23 @@ using System.Threading.Tasks;
 using osu.Framework.Allocation;
 using osu.Framework.Audio.Track;
 using osu.Framework.Bindables;
+using osu.Framework.Development;
 using osu.Framework.Extensions;
 using osu.Framework.Graphics.Textures;
 using osu.Framework.Lists;
 using osu.Framework.Logging;
+using osu.Framework.Platform;
 using osu.Framework.Threading;
 using osu.Game.Configuration;
 using osu.Game.Database;
+using osu.Game.Performance;
 using osu.Game.Rulesets;
 using osu.Game.Rulesets.Difficulty;
 using osu.Game.Rulesets.Mods;
 using osu.Game.Rulesets.Scoring;
 using osu.Game.Rulesets.UI;
 using osu.Game.Scoring;
+using osu.Game.Screens.Play;
 using osu.Game.Skinning;
 using osu.Game.Storyboards;
 using osu.Game.Utils;
@@ -65,6 +69,56 @@ namespace osu.Game.Beatmaps
         [Resolved]
         private Bindable<IReadOnlyList<Mod>> currentMods { get; set; } = null!;
 
+        [Resolved(CanBeNull = true)]
+        private Storage? storage { get; set; }
+
+        [Resolved(CanBeNull = true)]
+        private RealmAccess? realmAccess { get; set; }
+
+        [Resolved(CanBeNull = true)]
+        private RulesetStore? rulesetStore { get; set; }
+
+        [Resolved(CanBeNull = true)]
+        private OsuConfigManager? config { get; set; }
+
+        [Resolved(CanBeNull = true)]
+        private ILocalUserPlayInfo? localUserPlayInfo { get; set; }
+
+        [Resolved(CanBeNull = true)]
+        private IHighPerformanceSessionManager? highPerformanceSessionManager { get; set; }
+
+        private ModStarRatingStore? persistedStore;
+        private ModStarRatingSweeper? sweeper;
+        private IReadOnlyDictionary<string, int>? liveCalcVersions;
+        private bool idlePrecalcPaused;
+        private long lastHeavyFrameTicks;
+        private Bindable<StarRatingCalculationPerformanceMode>? performanceModeBindable;
+        private Bindable<int>? customThreadsBindable;
+
+        protected virtual bool EnablePersistedStore => GetType() == typeof(BeatmapDifficultyCache) && !DebugUtils.IsNUnitRunning;
+        protected virtual bool EnableIdlePrecalc => EnablePersistedStore;
+
+        /// <summary>
+        /// Invoked on the update thread when a full-library mod star rating sweep finishes.
+        /// </summary>
+        internal event Action<ModComboKey>? ActiveSweepCompleted;
+
+        /// <summary>
+        /// Invoked on the update thread when sweep/pre-calculation/store status changes.
+        /// </summary>
+        public event Action? ModStarRatingStateChanged;
+
+        internal void NotifyActiveSweepCompletedForTests(ModComboKey key) => ActiveSweepCompleted?.Invoke(key);
+
+        public double LastSidecarLoadMs => persistedStore?.LastLoadMs ?? 0;
+        public long SidecarEstimatedMemoryBytes => persistedStore?.EstimatedMemoryBytes ?? 0;
+        public (double ElapsedMs, int Computed, int Failed)? LastCompletedSweepSummary => sweeper?.LastCompletedSweepStats is { } s ? (s.ElapsedMs, s.Computed, s.Failed) : null;
+
+        public (double ElapsedMs, int Computed, int Failed, int WorkerCount, int SaveCount, double TotalSaveMs, int YieldCount, double TotalYieldMs, double TotalDecodeMs, double TotalCalcMs)? LastCompletedSweepDetails =>
+            sweeper?.LastCompletedSweepStats is { } s
+                ? (s.ElapsedMs, s.Computed, s.Failed, s.WorkerCount, s.SaveCount, s.TotalSaveMs, s.YieldCount, s.TotalYieldMs, s.TotalDecodeMs, s.TotalCalcMs)
+                : null;
+
         private ModSettingChangeTracker? modSettingChangeTracker;
         private ScheduledDelegate? debouncedModSettingsChange;
 
@@ -73,6 +127,27 @@ namespace osu.Game.Beatmaps
         /// Invoked once per bindable update, so a beatmap tracked by multiple bindables is reported once for each of them.
         /// </summary>
         internal event Action<IBeatmapInfo, StarDifficulty>? TrackedDifficultyUpdated;
+
+        /// <summary>
+        /// Invoked on the update thread with beatmaps whose cached difficulties changed: a computed difficulty was stored (by any caller, bindable or
+        /// <see cref="GetDifficultyAsync"/>), or the beatmap was invalidated (see <see cref="Invalidate(IBeatmapInfo, IBeatmapInfo)"/>).
+        /// </summary>
+        /// <remarks>
+        /// Raised for every ruleset and mod combination, so receivers should look up the difficulty for their own ruleset and mods (for example with
+        /// <see cref="GetExistingDifficulty"/>) rather than assume one changed. Changes are batched, and a beatmap may be reported without its value for
+        /// any particular key having changed. Only raised after the change can be observed by lookups. Computations returning null or throwing before
+        /// storage aren't reported; cancellation after successful computation does not guarantee that storage is prevented. Not raised by <see cref="MemoryCachingComponent{TLookup,TValue}.Clear"/>.
+        /// </remarks>
+        internal event Action<IReadOnlyCollection<BeatmapInfo>>? DifficultiesChanged;
+
+        /// <summary>
+        /// Beatmaps waiting for the next <see cref="DifficultiesChanged"/>. Guarded by <see cref="changedDifficultiesLock"/>.
+        /// </summary>
+        private readonly HashSet<BeatmapInfo> changedDifficulties = new HashSet<BeatmapInfo>();
+
+        private readonly Lock changedDifficultiesLock = new Lock();
+
+        private bool changedDifficultiesFlushScheduled;
 
         protected override void LoadComplete()
         {
@@ -105,6 +180,76 @@ namespace osu.Game.Beatmaps
                     }
                 };
             }, true);
+
+            if (EnablePersistedStore && storage != null && realmAccess != null && rulesetStore != null)
+            {
+                var versions = new Dictionary<string, int>(StringComparer.Ordinal);
+                var dummyBeatmap = new FlatWorkingBeatmap(new Beatmap());
+
+                foreach (var ruleset in rulesetStore.AvailableRulesets)
+                {
+                    var instance = ruleset.CreateInstance();
+                    if (instance != null)
+                        versions[ruleset.ShortName] = instance.CreateDifficultyCalculator(dummyBeatmap).Version;
+                }
+
+                liveCalcVersions = versions;
+                persistedStore = new ModStarRatingStore
+                {
+                    DeferSavesUntilLoaded = true,
+                };
+
+                if (config != null)
+                {
+                    performanceModeBindable = config.GetBindable<StarRatingCalculationPerformanceMode>(OsuSetting.ToriiStarRatingPerformanceMode);
+                    customThreadsBindable = config.GetBindable<int>(OsuSetting.ToriiStarRatingCustomThreads);
+                }
+
+                // Offload binary sidecar load from the UI thread; sweeper awaits this before its first scan.
+                var storeLoadTask = Task.Run(() =>
+                {
+                    persistedStore.Load(storage, versions);
+                    invalidateEffectiveLookup();
+                    Scheduler.AddOnce(notifyModStarRatingStateChanged);
+                });
+
+                sweeper = new ModStarRatingSweeper(
+                    persistedStore,
+                    storage,
+                    realmAccess,
+                    rulesetStore,
+                    versions,
+                    () => localUserPlayInfo?.PlayingState.Value == LocalUserPlayingState.Playing
+                          || highPerformanceSessionManager?.IsSessionActive == true,
+                    () => (performanceModeBindable?.Value ?? StarRatingCalculationPerformanceMode.Balanced, customThreadsBindable?.Value ?? 4),
+                    () =>
+                    {
+                        long ticks = Volatile.Read(ref lastHeavyFrameTicks);
+                        return ticks != 0 && Stopwatch.GetElapsedTime(ticks).TotalMilliseconds < 80.0;
+                    },
+                    storeLoadTask);
+
+                sweeper.ActiveSweepCompleted += (key, _) =>
+                {
+                    invalidateEffectiveLookup();
+                    Schedule(() => ActiveSweepCompleted?.Invoke(key));
+                };
+                sweeper.StateChanged += () => Scheduler.AddOnce(notifyModStarRatingStateChanged);
+
+                if (idlePrecalcPaused)
+                    sweeper.SetCalculationPaused(true);
+
+                if (EnableIdlePrecalc)
+                    sweeper.StartIdlePrecalc(() => currentRuleset.Value, () => config?.Get<bool>(OsuSetting.ShowConvertedBeatmaps) ?? true);
+            }
+        }
+
+        protected override void Update()
+        {
+            base.Update();
+
+            if (sweeper != null && Clock.ElapsedFrameTime > 33.0)
+                Volatile.Write(ref lastHeavyFrameTicks, Stopwatch.GetTimestamp());
         }
 
         /// <summary>
@@ -114,21 +259,125 @@ namespace osu.Game.Beatmaps
         /// <param name="newBeatmap">The updated beatmap model.</param>
         public void Invalidate(IBeatmapInfo oldBeatmap, IBeatmapInfo newBeatmap)
         {
-            base.Invalidate(lookup => lookup.BeatmapInfo.Equals(oldBeatmap));
-
             lock (bindableUpdateLock)
             {
+                // Cached values are removed under the same lock as the invalidation is recorded on this beatmap's tracked bindables,
+                // and deliveries read both under it too (see updateBindable()). A delivery therefore either still finds the stored value,
+                // or finds none together with the recorded invalidation, never no value without it.
+                base.Invalidate(lookup => lookup.BeatmapInfo.Equals(oldBeatmap));
+                persistedStore?.Invalidate(oldBeatmap, newBeatmap);
+                sweeper?.MarkInvalidated();
+
                 bool trackedBindablesRefreshRequired = false;
 
                 foreach (var bsd in trackedBindables.Where(bsd => bsd.BeatmapInfo.Equals(oldBeatmap)))
                 {
                     bsd.BeatmapInfo = newBeatmap;
+                    bsd.InvalidationRevision++;
                     trackedBindablesRefreshRequired = true;
                 }
 
                 if (trackedBindablesRefreshRequired)
                     Scheduler.AddOnce(updateTrackedBindables);
             }
+
+            // Removing cached difficulties changes what lookups fall back to (stored star rating or approximation) until they're computed again.
+            // Both models are reported (usually the same beatmap). Receivers identify the beatmap by them, and look up with their own model.
+            if (newBeatmap is BeatmapInfo newBeatmapInfo)
+                queueDifficultiesChanged(newBeatmapInfo);
+            if (oldBeatmap is BeatmapInfo oldBeatmapInfo)
+                queueDifficultiesChanged(oldBeatmapInfo);
+        }
+
+        protected override void OnValueStored(DifficultyCacheLookup lookup, StarDifficulty? value)
+        {
+            base.OnValueStored(lookup, value);
+
+            if (persistedStore != null && liveCalcVersions != null && value != null)
+            {
+                var key = ModStarRatingKey.Build(lookup.Ruleset, lookup.OrderedMods);
+
+                if (key.IsPersistable
+                    && (!ModStarRatingKey.IsNoMod(key) || !lookup.BeatmapInfo.Ruleset.Equals(lookup.Ruleset))
+                    && liveCalcVersions.TryGetValue(key.RulesetShortName, out int calcVersion))
+                {
+                    string contentKey = ModStarRatingKey.GetBeatmapContentKey(lookup.BeatmapInfo);
+                    long epoch = persistedStore.GetInvalidationEpoch(contentKey);
+                    persistedStore.TrySet(contentKey, key, calcVersion, value.Value.Stars, epoch, ModStarRatingKey.IsStandardPreset(key));
+                }
+            }
+
+            // The stored value is what any lookup with the same key now finds, whichever caller computed it.
+            queueDifficultiesChanged(lookup.BeatmapInfo);
+        }
+
+        /// <summary>
+        /// Queues a beatmap for the next <see cref="DifficultiesChanged"/>. Thread-safe. Changes are batched into one update-thread callback.
+        /// </summary>
+        private void queueDifficultiesChanged(BeatmapInfo beatmap)
+        {
+            lock (changedDifficultiesLock)
+            {
+                changedDifficulties.Add(beatmap);
+
+                if (changedDifficultiesFlushScheduled)
+                    return;
+
+                changedDifficultiesFlushScheduled = true;
+            }
+
+            Schedule(flushChangedDifficulties);
+        }
+
+        private void flushChangedDifficulties()
+        {
+            BeatmapInfo[] changed;
+
+            lock (changedDifficultiesLock)
+            {
+                changed = changedDifficulties.ToArray();
+                changedDifficulties.Clear();
+                changedDifficultiesFlushScheduled = false;
+            }
+
+            if (changed.Length == 0)
+                return;
+
+            syncTrackedBindables(changed);
+            DifficultiesChanged?.Invoke(changed);
+        }
+
+        /// <summary>
+        /// Gives tracked bindables of changed beatmaps the difficulty now stored for the current ruleset and mods, if it differs from theirs.
+        /// </summary>
+        /// <remarks>
+        /// A stored difficulty is what every new request for that key gets. A bindable can show another one while its own request is still pending (it shows
+        /// a seed), or after a later store for the same key replaced the value it received. Without this, sorting and filtering (which read the stored value)
+        /// could move a panel while it still displays the earlier number. Nothing is computed, only changed beatmaps are looked at, and nothing is stored,
+        /// so this can't cause further changes. <see cref="TrackedDifficultyUpdated"/> isn't raised here, as <see cref="DifficultiesChanged"/> covers it.
+        /// </remarks>
+        private void syncTrackedBindables(BeatmapInfo[] changed)
+        {
+            var changedSet = new HashSet<BeatmapInfo>(changed);
+            var updates = new List<(BindableStarDifficulty bindable, StarDifficulty difficulty)>();
+
+            lock (bindableUpdateLock)
+            {
+                foreach (var b in trackedBindables)
+                {
+                    // Cancelled bindables belong to consumers that have moved on (e.g. pooled carousel panels now showing another beatmap).
+                    if (b.CancellationToken.IsCancellationRequested || b.BeatmapInfo is not BeatmapInfo beatmapInfo || !changedSet.Contains(beatmapInfo))
+                        continue;
+
+                    var stored = GetExistingDifficulty(beatmapInfo, currentRuleset.Value, currentMods.Value);
+
+                    if (stored != null && !stored.Value.Equals(b.Value))
+                        updates.Add((b, stored.Value));
+                }
+            }
+
+            foreach (var (bindable, difficulty) in updates)
+                bindable.Value = difficulty;
         }
 
         /// <summary>
@@ -246,7 +495,8 @@ namespace osu.Game.Beatmaps
 
         /// <summary>
         /// Retrieves the effective star rating for a beatmap, considering active mods and cached difficulties.
-        /// If not yet computed in the difficulty cache, falls back to a fast approximation for difficulty-altering mods.
+        /// An exact difficulty already cached for exactly this ruleset and these mods is preferred, with or without difficulty-altering mods.
+        /// If none is cached, falls back to a fast approximation for difficulty-altering mods, or the stored star rating otherwise.
         /// </summary>
         /// <param name="beatmapInfo">The beatmap.</param>
         /// <param name="rulesetInfo">The ruleset.</param>
@@ -254,15 +504,150 @@ namespace osu.Game.Beatmaps
         /// <returns>The effective star rating.</returns>
         public double GetEffectiveStarRating(BeatmapInfo beatmapInfo, IRulesetInfo? rulesetInfo = null, IEnumerable<Mod>? mods = null)
         {
-            if (mods == null || !ModUtils.FlattenMods(mods).Any(StarRatingApproximator.ModAffectsDifficulty))
-                return beatmapInfo.StarRating;
-
+            // Panels display the exact difficulty once it's computed, even without difficulty-altering mods (where it can differ from the stored star rating).
+            // Using the same cached value keeps sorting, filtering and grouping consistent with what is displayed. Nothing is computed here.
             var existing = GetExistingDifficulty(beatmapInfo, rulesetInfo, mods);
             if (existing != null)
                 return existing.Value.Stars;
 
+            if (TryGetPersistedStarRating(beatmapInfo, rulesetInfo, mods, out double persistedStars))
+                return persistedStars;
+
+            if ((mods == null || !ModUtils.FlattenMods(mods).Any(StarRatingApproximator.ModAffectsDifficulty))
+                && (rulesetInfo == null || beatmapInfo.Ruleset.Equals(rulesetInfo)))
+            {
+                return beatmapInfo.StarRating;
+            }
+
             return StarRatingApproximator.Approximate(beatmapInfo, rulesetInfo, mods);
         }
+
+        internal bool TryGetPersistedStarRating(BeatmapInfo beatmapInfo, IRulesetInfo? rulesetInfo, IEnumerable<Mod>? mods, out double stars)
+        {
+            if (persistedStore == null || liveCalcVersions == null)
+            {
+                stars = 0;
+                return false;
+            }
+
+            var targetRuleset = rulesetInfo ?? beatmapInfo.Ruleset;
+            var key = ModStarRatingKey.Build(targetRuleset, mods);
+
+            if (!liveCalcVersions.TryGetValue(key.RulesetShortName, out int calcVersion))
+            {
+                stars = 0;
+                return false;
+            }
+
+            return persistedStore.TryGet(ModStarRatingKey.GetBeatmapContentKey(beatmapInfo), key, calcVersion, out stars);
+        }
+
+        public bool HasExactStarRating(BeatmapInfo beatmapInfo, IRulesetInfo? rulesetInfo, IEnumerable<Mod>? mods)
+            => GetExistingDifficulty(beatmapInfo, rulesetInfo, mods) != null || TryGetPersistedStarRating(beatmapInfo, rulesetInfo, mods, out _);
+
+        public virtual bool IsActiveSweepRunningFor(IRulesetInfo? ruleset, IEnumerable<Mod>? mods)
+            => sweeper?.IsActiveSweepRunningFor(ruleset as RulesetInfo, mods) ?? false;
+
+        public bool IsComboComplete(IRulesetInfo? ruleset, IEnumerable<Mod>? mods, bool allowConverted)
+            => sweeper?.IsComboComplete(ruleset as RulesetInfo, mods, allowConverted) ?? false;
+
+        internal void RequestFullLibrarySweep(IRulesetInfo? ruleset, IReadOnlyList<Mod>? mods, bool allowConverted, IReadOnlyList<Guid>? priorityBeatmapIds = null)
+        {
+            if (sweeper != null && ruleset is RulesetInfo localRuleset)
+                sweeper.StartActiveSweep(localRuleset, mods, allowConverted, priorityBeatmapIds);
+        }
+
+        public bool IsIdlePrecalcPaused => sweeper?.IsIdlePrecalcPaused ?? idlePrecalcPaused;
+        public bool IsCalculationPaused => IsIdlePrecalcPaused;
+
+        public void SetIdlePrecalcPaused(bool paused)
+        {
+            idlePrecalcPaused = paused;
+            sweeper?.SetIdlePrecalcPaused(paused);
+            Scheduler.AddOnce(notifyModStarRatingStateChanged);
+        }
+
+        public void SetCalculationPaused(bool paused)
+        {
+            idlePrecalcPaused = paused;
+            sweeper?.SetCalculationPaused(paused);
+            Scheduler.AddOnce(notifyModStarRatingStateChanged);
+        }
+
+        public ModStarRatingStatusSnapshot GetModStarRatingStatus(
+            IRulesetInfo? ruleset,
+            IReadOnlyList<Mod>? mods,
+            bool allowConverted,
+            bool sortUsesEffectiveStars)
+        {
+            if (sweeper != null)
+                return sweeper.GetStatusSnapshot(ruleset as RulesetInfo, mods, allowConverted, sortUsesEffectiveStars, liveCalcVersions);
+
+            if (ruleset == null)
+                return ModStarRatingStatusSnapshot.Empty;
+
+            var key = ModStarRatingKey.Build(ruleset, mods);
+            string rulesetDisplay = ModStarRatingKey.FormatRulesetDisplayName(key.RulesetShortName);
+            bool supportsConverts = ModStarRatingKey.RulesetHasConverts(key.RulesetShortName);
+            bool effectiveAllowConverted = allowConverted && supportsConverts;
+            string displayLabel = ModStarRatingKey.FormatDisplayLabel(key);
+            var state = !key.IsPersistable
+                ? ModStarRatingState.LiveOnly
+                : (ModStarRatingKey.IsNoMod(key) && !effectiveAllowConverted ? ModStarRatingState.ExactNative : ModStarRatingState.Unavailable);
+
+            return new ModStarRatingStatusSnapshot(
+                key.RulesetShortName,
+                rulesetDisplay,
+                supportsConverts,
+                key.CanonicalMods,
+                displayLabel,
+                effectiveAllowConverted,
+                sortUsesEffectiveStars,
+                state,
+                0,
+                0,
+                0,
+                IdlePrecalcState.Disabled,
+                null,
+                null,
+                0,
+                0,
+                null,
+                idlePrecalcPaused);
+        }
+
+        public ModStarRatingStoreSummary GetModStarRatingStoreSummary()
+            => persistedStore?.GetSummary(
+                   liveCalcVersions,
+                   sweeper != null ? (rs, _) => sweeper.GetKnownEligibleCount(rs) : null,
+                   sweeper != null ? (rs, mods) => sweeper.IsComboMarkedComplete(rs, mods) : null)
+               ?? ModStarRatingStoreSummary.Empty;
+
+        public void RequestManualSweep(IRulesetInfo? ruleset, IReadOnlyList<Mod>? mods, bool allowConverted)
+        {
+            if (sweeper != null && ruleset is RulesetInfo localRuleset)
+            {
+                idlePrecalcPaused = false;
+                sweeper.StartActiveSweep(localRuleset, mods, allowConverted, forceResume: true);
+            }
+        }
+
+        public void SavePersistedStore()
+        {
+            if (storage != null)
+                persistedStore?.Save(storage);
+        }
+
+        public void ClearAllIncludingPersisted(bool deleteDiskFile = false)
+        {
+            sweeper?.CancelActiveSweepAndReset();
+            base.Clear();
+            persistedStore?.Clear(deleteDiskFile, storage);
+            invalidateEffectiveLookup();
+            Scheduler.AddOnce(notifyModStarRatingStateChanged);
+        }
+
+        private void notifyModStarRatingStateChanged() => ModStarRatingStateChanged?.Invoke();
 
         /// <summary>
         /// Creates a lookup which returns the same values as <see cref="GetEffectiveStarRating"/> for many beatmaps with the same ruleset and mods.
@@ -369,14 +754,20 @@ namespace osu.Game.Beatmaps
         /// </list>
         /// </param>
         /// <param name="computationDelay">In the case a cached lookup was not possible, a value in milliseconds of to wait until performing potentially intensive lookup.</param>
+        /// <remarks>Must be called with <see cref="bindableUpdateLock"/> held (as both callers do), so the invalidation revision is read consistently.</remarks>
         private void updateBindable(BindableStarDifficulty bindable, IRulesetInfo? rulesetInfo, IEnumerable<Mod>? mods, CancellationTokenSource linkedCancellationTokenSource, int computationDelay = 0)
         {
             // The bindable's beatmap may be replaced by Invalidate() before this completes, so report the beatmap this computation was for.
             var beatmapInfo = bindable.BeatmapInfo;
+            var requestedRuleset = rulesetInfo ?? beatmapInfo.Ruleset;
+            var requestedMods = DifficultyCacheLookup.OrderMods(mods);
+
+            // Whether this bindable's beatmap is invalidated after this request starts is detected by this changing (see Invalidate()).
+            int requestRevision = bindable.InvalidationRevision;
 
             // GetDifficultyAsync will fall back to existing data from IBeatmapInfo if not locally available
             // (contrary to GetAsync)
-            GetDifficultyAsync(beatmapInfo, rulesetInfo, mods, linkedCancellationTokenSource.Token, computationDelay)
+            GetDifficultyAsync(beatmapInfo, requestedRuleset, requestedMods, linkedCancellationTokenSource.Token, computationDelay)
                 .ContinueWith(task =>
                     {
                         // We're on a threadpool thread, but we should exit back to the update thread so consumers can safely handle value-changed events.
@@ -385,11 +776,46 @@ namespace osu.Game.Beatmaps
                             if (!linkedCancellationTokenSource.IsCancellationRequested)
                             {
                                 StarDifficulty? starDifficulty = task.GetResultSafely();
+                                var selectedRuleset = currentRuleset.Value ?? bindable.BeatmapInfo.Ruleset;
+                                var selectedMods = DifficultyCacheLookup.OrderMods(currentMods.Value);
 
-                                if (starDifficulty != null)
+                                // A setting can change before its debounced cancellation runs. Never deliver the old key then.
+                                bool requestIsCurrent = bindable.BeatmapInfo.Equals(beatmapInfo)
+                                                        && requestedRuleset.Equals(selectedRuleset)
+                                                        && requestedMods.SequenceEqual(selectedMods);
+
+                                if (requestIsCurrent)
                                 {
-                                    bindable.Value = starDifficulty.Value;
-                                    TrackedDifficultyUpdated?.Invoke(beatmapInfo, starDifficulty.Value);
+                                    if (beatmapInfo is BeatmapInfo localBeatmap && requestedRuleset is RulesetInfo localRuleset)
+                                    {
+                                        StarDifficulty? published;
+                                        bool invalidatedSinceRequest;
+
+                                        // Read together, under the lock Invalidate() removes values and records invalidations under.
+                                        lock (bindableUpdateLock)
+                                        {
+                                            published = GetExistingDifficulty(localBeatmap, localRuleset, requestedMods);
+                                            invalidatedSinceRequest = bindable.InvalidationRevision != requestRevision;
+                                        }
+
+                                        // A later same-key store can win while this delivery waits. Agree with the actual current publication,
+                                        // including its attributes, not the captured task result. This does not promise cache freshness.
+                                        if (published != null)
+                                            starDifficulty = published;
+                                        // A value removed by an invalidation of this beatmap must not be resurrected by a delayed successful completion.
+                                        // The effective fallback is delivered instead, until the refresh which that invalidation scheduled delivers a new value.
+                                        else if (starDifficulty != null && invalidatedSinceRequest)
+                                            starDifficulty = new StarDifficulty(getEffectiveStarRating(bindable.BeatmapInfo), bindable.Value.MaxCombo);
+
+                                        // Otherwise, a non-null result which nothing has removed is delivered as returned. That includes results of
+                                        // GetDifficultyAsync() overrides which don't store them. A failed/null computation keeps the existing seed, as before.
+                                    }
+
+                                    if (starDifficulty != null)
+                                    {
+                                        bindable.Value = starDifficulty.Value;
+                                        TrackedDifficultyUpdated?.Invoke(beatmapInfo, starDifficulty.Value);
+                                    }
                                 }
                             }
 
@@ -483,6 +909,9 @@ namespace osu.Game.Beatmaps
             modSettingChangeTracker?.Dispose();
 
             cancelTrackedBindableUpdate();
+            sweeper?.Dispose();
+            if (storage != null)
+                persistedStore?.Save(storage);
             updateScheduler.Dispose();
         }
 
@@ -550,6 +979,8 @@ namespace osu.Game.Beatmaps
             private readonly Mod[] flattenedMods;
             private readonly double rate;
             private readonly bool modsAffectDifficulty;
+            private readonly ModStarRatingStore? persistedStore;
+            private readonly ModStarRatingStore.ComboTable? persistedTable;
 
             public EffectiveStarRatingLookup(BeatmapDifficultyCache cache, IRulesetInfo? rulesetInfo, IEnumerable<Mod>? mods)
             {
@@ -569,19 +1000,39 @@ namespace osu.Game.Beatmaps
                     rate = 1.0;
                 }
 
-                orderedMods = modsAffectDifficulty ? DifficultyCacheLookup.OrderMods(mods) : Array.Empty<Mod>();
+                // Also needed without difficulty-altering mods, as exact cached difficulties are preferred then too.
+                orderedMods = DifficultyCacheLookup.OrderMods(mods);
+
+                if (cache.persistedStore != null && cache.liveCalcVersions != null && rulesetInfo != null)
+                {
+                    var key = ModStarRatingKey.Build(rulesetInfo, mods);
+                    if (cache.liveCalcVersions.TryGetValue(key.RulesetShortName, out int calcVersion))
+                    {
+                        persistedStore = cache.persistedStore;
+                        persistedTable = persistedStore.TryGetTable(key, calcVersion);
+                    }
+                }
             }
 
             public double GetEffectiveStarRating(BeatmapInfo beatmapInfo)
             {
-                if (!modsAffectDifficulty)
-                    return beatmapInfo.StarRating;
-
                 // same as GetExistingDifficulty, but sharing one ordered copy of the mods across all lookups
                 if ((rulesetInfo ?? beatmapInfo.Ruleset) is RulesetInfo localRulesetInfo
                     && cache.CheckExists(DifficultyCacheLookup.FromOrderedMods(beatmapInfo, localRulesetInfo, orderedMods), out var existing)
                     && existing != null)
                     return existing.Value.Stars;
+
+                if (persistedStore != null)
+                {
+                    if (persistedTable != null && persistedStore.TryGetFromTable(persistedTable, ModStarRatingKey.GetBeatmapContentKey(beatmapInfo), out double persistedStars))
+                        return persistedStars;
+
+                    if (rulesetInfo == null && cache.TryGetPersistedStarRating(beatmapInfo, null, orderedMods, out double fallbackPersisted))
+                        return fallbackPersisted;
+                }
+
+                if (!modsAffectDifficulty && (rulesetInfo == null || beatmapInfo.Ruleset.Equals(rulesetInfo)))
+                    return beatmapInfo.StarRating;
 
                 return StarRatingApproximator.Approximate(beatmapInfo, rulesetInfo, rate, flattenedMods);
             }
@@ -591,6 +1042,12 @@ namespace osu.Game.Beatmaps
         {
             public IBeatmapInfo BeatmapInfo;
             public readonly CancellationToken CancellationToken;
+
+            /// <summary>
+            /// Incremented each time <see cref="BeatmapInfo"/> is invalidated (see <see cref="BeatmapDifficultyCache.Invalidate(IBeatmapInfo, IBeatmapInfo)"/>).
+            /// Only accessed with <see cref="BeatmapDifficultyCache.bindableUpdateLock"/> held.
+            /// </summary>
+            public int InvalidationRevision;
 
             public BindableStarDifficulty(IBeatmapInfo beatmapInfo, CancellationToken cancellationToken)
             {

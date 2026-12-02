@@ -1039,6 +1039,462 @@ namespace osu.Game.Tests.Beatmaps
             AddAssert("cancelled bindable not reported", () => reportedBeatmaps.Contains(cancelledBeatmap), () => Is.False);
         }
 
+        #region Publication, notification and delivery ownership
+
+        private const int held_request_timeout_ms = 10000;
+
+        private StarDifficulty? storedDifficulty(BeatmapInfo beatmap) => difficultyCache.GetExistingDifficulty(beatmap, Ruleset.Value, SelectedMods.Value);
+
+        private Task<StarDifficulty?> requestDirectly(BeatmapInfo beatmap, CancellationToken cancellationToken = default, int computationDelay = 0)
+            => difficultyCache.GetDifficultyAsync(beatmap, Ruleset.Value, SelectedMods.Value, cancellationToken, computationDelay);
+
+        private Action<IReadOnlyCollection<BeatmapInfo>> difficultiesChangedHandler;
+        private Action<IBeatmapInfo, StarDifficulty> trackedDifficultyUpdatedHandler;
+
+        /// <summary>
+        /// Records the cache's notifications for one beatmap, through the actual events.
+        /// </summary>
+        private void recordNotifications(Func<BeatmapInfo> beatmap, List<BeatmapInfo> changed, List<StarDifficulty> trackedDeliveries) => AddStep("record notifications", () =>
+        {
+            var target = beatmap();
+
+            difficultyCache.DifficultiesChanged += difficultiesChangedHandler = beatmaps => changed?.AddRange(beatmaps.Where(b => b.Equals(target)));
+            difficultyCache.TrackedDifficultyUpdated += trackedDifficultyUpdatedHandler = (b, d) =>
+            {
+                if (ReferenceEquals(b, target))
+                    trackedDeliveries?.Add(d);
+            };
+        });
+
+        [TearDownSteps]
+        public void TearDownNotificationRecording() => AddStep("stop recording notifications", () =>
+        {
+            if (difficultiesChangedHandler != null)
+                difficultyCache.DifficultiesChanged -= difficultiesChangedHandler;
+
+            if (trackedDifficultyUpdatedHandler != null)
+                difficultyCache.TrackedDifficultyUpdated -= trackedDifficultyUpdatedHandler;
+
+            difficultiesChangedHandler = null;
+            trackedDifficultyUpdatedHandler = null;
+        });
+
+        [Test]
+        public void TestDuplicateStoresAndCacheHitsDoNotLoop()
+        {
+            BeatmapInfo beatmap = null;
+            Task<StarDifficulty?> first = null;
+            Task<StarDifficulty?> second = null;
+            var reports = new List<BeatmapInfo>();
+            int reportsAfterStores = 0;
+            int computationsAfterStores = 0;
+
+            AddStep("create beatmap", () => beatmap = createDetachedBeatmap());
+            recordNotifications(() => beatmap, reports, null);
+            AddStep("hold each request", () => difficultyCache.HoldEachRequest());
+
+            AddStep("start two concurrent misses for one key", () =>
+            {
+                first = requestDirectly(beatmap);
+                second = requestDirectly(beatmap);
+            });
+            AddAssert("both computing", () => difficultyCache.HeldRequestsFor(beatmap).Length, () => Is.EqualTo(2));
+
+            AddStep("complete both with the same value", () =>
+            {
+                foreach (var request in difficultyCache.HeldRequestsFor(beatmap))
+                    request.Release(new StarDifficulty(6.0, 0));
+            });
+
+            AddUntilStep("both stored and returned", () => first.IsCompleted && second.IsCompleted);
+            AddUntilStep("stores reported", () => reports.Count, () => Is.GreaterThan(0));
+            AddUntilStep("notifications settled", () => !difficultyCache.SchedulerHasPendingTasks);
+            AddAssert("at most one report per store", () => reports.Count, () => Is.LessThanOrEqualTo(2));
+
+            AddStep("request the cached value directly", () =>
+            {
+                reportsAfterStores = reports.Count;
+                computationsAfterStores = difficultyCache.ComputationRequests;
+
+                var hit = requestDirectly(beatmap);
+                Assert.That(hit.IsCompletedSuccessfully, Is.True, "cache hit returns immediately");
+                Assert.That(hit.GetResultSafely()?.Stars, Is.EqualTo(6.0));
+            });
+
+            AddWaitStep("allow any notification to run", 10);
+            AddAssert("cache hit not reported", () => reports.Count, () => Is.EqualTo(reportsAfterStores));
+            AddAssert("nothing computed again", () => difficultyCache.ComputationRequests, () => Is.EqualTo(computationsAfterStores));
+            AddAssert("nothing pending", () => difficultyCache.SchedulerHasPendingTasks, () => Is.False);
+        }
+
+        [Test]
+        public void TestStoreReportingAtNullFailureAndCancellationBoundaries()
+        {
+            BeatmapInfo nullResult = null;
+            BeatmapInfo failedResult = null;
+            BeatmapInfo cancelledAfterComputation = null;
+            BeatmapInfo cancelledBeforeComputation = null;
+
+            Task<StarDifficulty?> nullTask = null;
+            Task<StarDifficulty?> failedTask = null;
+            Task<StarDifficulty?> cancelledAfterTask = null;
+            Task<StarDifficulty?> cancelledBeforeTask = null;
+
+            var cancelledAfterSource = new CancellationTokenSource();
+            var cancelledBeforeSource = new CancellationTokenSource();
+            var reports = new List<BeatmapInfo>();
+
+            AddStep("create beatmaps", () =>
+            {
+                nullResult = createDetachedBeatmap();
+                failedResult = createDetachedBeatmap();
+                cancelledAfterComputation = createDetachedBeatmap();
+                cancelledBeforeComputation = createDetachedBeatmap();
+            });
+
+            AddStep("record notifications", () => difficultyCache.DifficultiesChanged += difficultiesChangedHandler = beatmaps => reports.AddRange(beatmaps));
+            AddStep("hold each request", () => difficultyCache.HoldEachRequest());
+
+            AddStep("start requests", () =>
+            {
+                nullTask = requestDirectly(nullResult);
+
+                failedTask = requestDirectly(failedResult);
+                // The failure is deliberately observed by this test.
+                failedTask.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
+                cancelledAfterTask = requestDirectly(cancelledAfterComputation, cancelledAfterSource.Token);
+
+                cancelledBeforeSource.Cancel();
+                cancelledBeforeTask = requestDirectly(cancelledBeforeComputation, cancelledBeforeSource.Token, computationDelay: 50);
+            });
+
+            AddAssert("cancelled before computation never computed", () => difficultyCache.HeldRequestsFor(cancelledBeforeComputation).Length, () => Is.Zero);
+            AddStep("cancel after computation started", () => cancelledAfterSource.Cancel());
+
+            AddStep("complete computations", () =>
+            {
+                difficultyCache.HeldRequestsFor(nullResult).Single().Release(null);
+                difficultyCache.HeldRequestsFor(failedResult).Single().Fail(new InvalidOperationException("test-induced computation failure"));
+                difficultyCache.HeldRequestsFor(cancelledAfterComputation).Single().Release(new StarDifficulty(6.5, 0));
+            });
+
+            AddUntilStep("all requests finished", () => nullTask.IsCompleted && failedTask.IsCompleted && cancelledAfterTask.IsCompleted && cancelledBeforeTask.IsCompleted);
+            AddUntilStep("store after cancellation reported", () => reports.Contains(cancelledAfterComputation));
+            AddUntilStep("notifications settled", () => !difficultyCache.SchedulerHasPendingTasks);
+
+            AddAssert("failure surfaced to its caller", () => failedTask.IsFaulted && failedTask.Exception?.InnerException is InvalidOperationException);
+            AddAssert("cancelled before computation", () => cancelledBeforeTask.IsCanceled);
+            AddAssert("null result returned", () => nullTask.GetResultSafely(), () => Is.Null);
+
+            AddAssert("value stored despite cancellation after computation", () => storedDifficulty(cancelledAfterComputation)?.Stars, () => Is.EqualTo(6.5));
+            AddAssert("null result not stored", () => storedDifficulty(nullResult), () => Is.Null);
+            AddAssert("failed result not stored", () => storedDifficulty(failedResult), () => Is.Null);
+            AddAssert("cancelled result not stored", () => storedDifficulty(cancelledBeforeComputation), () => Is.Null);
+
+            AddAssert("only the store was reported", () => reports.Where(b => !b.Equals(cancelledAfterComputation)), () => Is.Empty);
+
+            AddAssert("cache hit returns despite a cancelled token", () =>
+            {
+                var hit = requestDirectly(cancelledAfterComputation, cancelledAfterSource.Token);
+                return hit.IsCompletedSuccessfully && hit.GetResultSafely()?.Stars == 6.5;
+            });
+        }
+
+        [Test]
+        public void TestWaitingTrackedBindableSyncsToAnotherCallersStore()
+        {
+            BeatmapInfo beatmap = null;
+            IBindable<StarDifficulty> bindable = null;
+            Task<StarDifficulty?> other = null;
+            var deliveries = new List<StarDifficulty>();
+
+            AddStep("create beatmap", () => beatmap = createDetachedBeatmap());
+            recordNotifications(() => beatmap, null, deliveries);
+            AddStep("hold each request", () => difficultyCache.HoldEachRequest());
+
+            AddStep("start tracked bindable and another caller", () =>
+            {
+                bindable = difficultyCache.GetBindableDifficulty(beatmap);
+                other = requestDirectly(beatmap);
+            });
+
+            AddAssert("both computing", () => difficultyCache.HeldRequestsFor(beatmap).Length, () => Is.EqualTo(2));
+            AddAssert("bindable waits with its seed", () => bindable.Value.Stars, () => Is.EqualTo(beatmap.StarRating));
+
+            AddStep("other caller stores", () => difficultyCache.HeldRequestsFor(beatmap)[1].Release(new StarDifficulty(6.5, 0)));
+            AddUntilStep("other caller finished", () => other.IsCompleted);
+            AddUntilStep("bindable synced to the stored value", () => bindable.Value.Stars, () => Is.EqualTo(6.5));
+            AddAssert("sync is not a tracked delivery", () => deliveries, () => Is.Empty);
+
+            AddStep("bindable's own computation stores the same value", () => difficultyCache.HeldRequestsFor(beatmap)[0].Release(new StarDifficulty(6.5, 0)));
+            AddUntilStep("bindable's own completion delivered once", () => deliveries.Count, () => Is.EqualTo(1));
+            AddUntilStep("notifications settled", () => !difficultyCache.SchedulerHasPendingTasks);
+            AddAssert("delivered the stored value", () => deliveries.Single().Stars, () => Is.EqualTo(6.5));
+            AddAssert("bindable agrees with the cache", () => bindable.Value.Stars, () => Is.EqualTo(storedDifficulty(beatmap)?.Stars));
+        }
+
+        [Test]
+        public void TestLateOldStoreAndDelayedTrackedCompletionAgreeAfterSettling()
+        {
+            BeatmapInfo beatmap = null;
+            IBindable<StarDifficulty> bindable = null;
+            Task<StarDifficulty?> oldDirect = null;
+            var bindableValues = new List<double>();
+            var deliveries = new List<StarDifficulty>();
+            var changed = new List<BeatmapInfo>();
+
+            AddStep("create beatmap", () => beatmap = createDetachedBeatmap());
+            recordNotifications(() => beatmap, changed, deliveries);
+            AddStep("hold each request", () => difficultyCache.HoldEachRequest());
+
+            AddStep("start tracked bindable and an old direct request", () =>
+            {
+                bindable = difficultyCache.GetBindableDifficulty(beatmap);
+                bindable.BindValueChanged(v => bindableValues.Add(v.NewValue.Stars));
+                oldDirect = requestDirectly(beatmap);
+            });
+            AddAssert("both computing", () => difficultyCache.HeldRequestsFor(beatmap).Length, () => Is.EqualTo(2));
+
+            AddStep("invalidate beatmap", () => difficultyCache.Invalidate(beatmap, beatmap));
+            AddUntilStep("refresh request computing", () => difficultyCache.HeldRequestsFor(beatmap).Length, () => Is.EqualTo(3));
+            AddStep("finish the superseded initial request without a value", () => difficultyCache.HeldRequestsFor(beatmap)[0].Release(null));
+
+            AddStep("store new B, then late old A, while the update thread is held", () =>
+            {
+                var requests = difficultyCache.HeldRequestsFor(beatmap);
+
+                requests[2].Release(new StarDifficulty(7.0, 0));
+                Assert.That(SpinWait.SpinUntil(() => storedDifficulty(beatmap)?.Stars == 7.0, held_request_timeout_ms), Is.True, "B stored");
+
+                requests[1].Release(new StarDifficulty(6.0, 0));
+                Assert.That(SpinWait.SpinUntil(() => oldDirect.IsCompleted, held_request_timeout_ms), Is.True, "late A stored");
+
+                Assert.That(storedDifficulty(beatmap)?.Stars, Is.EqualTo(6.0), "late A replaced B in the cache");
+                Assert.That(bindableValues, Is.Empty, "nothing was delivered while the update thread was held");
+                Assert.That(deliveries, Is.Empty);
+            });
+
+            AddUntilStep("B's delayed completion delivered", () => deliveries.Count, () => Is.EqualTo(1));
+            AddUntilStep("notifications settled", () => !difficultyCache.SchedulerHasPendingTasks);
+
+            AddAssert("delayed completion delivered the actual publication, not its captured B", () => deliveries.Single().Stars, () => Is.EqualTo(6.0));
+            AddAssert("bindable agrees with the stored late A", () => bindable.Value.Stars, () => Is.EqualTo(storedDifficulty(beatmap)?.Stars));
+            AddAssert("stored value is the late A (freshness is not repaired)", () => storedDifficulty(beatmap)?.Stars, () => Is.EqualTo(6.0));
+            AddAssert("late store was reported", () => changed, () => Does.Contain(beatmap));
+            AddAssert("old direct caller got its own value", () => oldDirect.GetResultSafely()?.Stars, () => Is.EqualTo(6.0));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void TestSelectedSettingChangeBeforeOldKeyCompletion(bool changeBack)
+        {
+            const double old_key_result = 2.22;
+
+            OsuModDoubleTime dt = null;
+            BeatmapInfo beatmap = null;
+            IBindable<StarDifficulty> bindable = null;
+            var bindableValues = new List<double>();
+            var deliveries = new List<StarDifficulty>();
+            double settingChangeTime = 0;
+
+            static double speedOf(BeatmapDifficultyCache.DifficultyCacheLookup lookup) =>((ModRateAdjust)lookup.OrderedMods.SingleOrDefault(mod => mod is ModRateAdjust))?.SpeedChange.Value ?? 1;
+
+            AddStep("set computation function", () => difficultyCache.ComputeDifficulty = lookup => new StarDifficulty(BASE_STARS + speedOf(lookup), 0));
+            AddStep("select DT 1.5", () => SelectedMods.Value = new[] { dt = new OsuModDoubleTime { SpeedChange = { Value = 1.5 } } });
+
+            AddStep("create beatmap and bindable", () =>
+            {
+                beatmap = createDetachedBeatmap();
+                bindable = difficultyCache.GetBindableDifficulty(beatmap);
+            });
+            AddUntilStep("bindable at 1.5 key", () => bindable.Value.Stars, () => Is.EqualTo(BASE_STARS + 1.5));
+
+            recordNotifications(() => beatmap, null, deliveries);
+            AddStep("record bindable values", () => bindable.BindValueChanged(v => bindableValues.Add(v.NewValue.Stars)));
+            AddStep("hold each request", () => difficultyCache.HoldEachRequest());
+            AddStep("invalidate to start an old-key request", () => difficultyCache.Invalidate(beatmap, beatmap));
+            AddUntilStep("old-key request computing", () => difficultyCache.HeldRequestsFor(beatmap).Length, () => Is.EqualTo(1));
+
+            AddStep("change setting, then complete the old-key request before the debounced refresh", () =>
+            {
+                var oldKeyRequest = difficultyCache.HeldRequestsFor(beatmap).Single();
+                Assert.That(speedOf(oldKeyRequest.Lookup), Is.EqualTo(1.5));
+
+                settingChangeTime = Time.Current;
+                dt.SpeedChange.Value = 1.25;
+
+                if (changeBack)
+                    dt.SpeedChange.Value = 1.5;
+
+                oldKeyRequest.Release(new StarDifficulty(old_key_result, 0));
+            });
+
+            if (!changeBack)
+            {
+                AddUntilStep("new-key request computing", () => difficultyCache.HeldRequestsFor(beatmap).Any(r => speedOf(r.Lookup) == 1.25));
+                AddAssert("obsolete-key result not delivered", () => deliveries.Select(d => d.Stars), () => Does.Not.Contain(old_key_result));
+                AddAssert("bindable never showed it", () => bindableValues, () => Does.Not.Contain(old_key_result));
+
+                AddStep("complete new-key request", () => difficultyCache.HeldRequestsFor(beatmap).Single(r => speedOf(r.Lookup) == 1.25).Release(new StarDifficulty(BASE_STARS + 1.25, 0)));
+                AddUntilStep("bindable at new key", () => bindable.Value.Stars, () => Is.EqualTo(BASE_STARS + 1.25));
+                AddUntilStep("notifications settled", () => !difficultyCache.SchedulerHasPendingTasks);
+                AddAssert("obsolete-key result never delivered", () => deliveries.Select(d => d.Stars), () => Does.Not.Contain(old_key_result));
+                AddAssert("bindable never showed it", () => bindableValues, () => Does.Not.Contain(old_key_result));
+            }
+            else
+            {
+                // Changed back before the debounce, the request's key is current again. Whether its completion or the debounced refresh (a cache hit) runs first,
+                // the current-key result is what's delivered.
+                AddUntilStep("debounced refresh ran and updates settled", () => Time.Current - settingChangeTime > 200
+                                                                                   && !difficultyCache.SchedulerHasPendingTasks
+                                                                                   && deliveries.Any(d => d.Stars == old_key_result));
+                AddAssert("bindable agrees with the cache", () => bindable.Value.Stars, () => Is.EqualTo(storedDifficulty(beatmap)?.Stars));
+                AddAssert("bindable shows the current-key result", () => bindable.Value.Stars, () => Is.EqualTo(old_key_result));
+            }
+        }
+
+        [Test]
+        public void TestDelayedCompletionDeliversCurrentPublicationAttributes()
+        {
+            var firstAttributes = new DifficultyAttributes { StarRating = 6.1 };
+            var firstPerformance = new PerformanceAttributes { Total = 100 };
+            var latestAttributes = new DifficultyAttributes { StarRating = 6.2 };
+            var latestPerformance = new PerformanceAttributes { Total = 200 };
+
+            BeatmapInfo beatmap = null;
+            IBindable<StarDifficulty> bindable = null;
+            IBindable<StarDifficulty> hitBindable = null;
+            Task<StarDifficulty?> other = null;
+            var deliveries = new List<StarDifficulty>();
+
+            AddStep("create beatmap", () => beatmap = createDetachedBeatmap());
+            recordNotifications(() => beatmap, null, deliveries);
+            AddStep("hold each request", () => difficultyCache.HoldEachRequest());
+
+            AddStep("start tracked bindable and another caller", () =>
+            {
+                bindable = difficultyCache.GetBindableDifficulty(beatmap);
+                other = requestDirectly(beatmap);
+            });
+            AddAssert("both computing", () => difficultyCache.HeldRequestsFor(beatmap).Length, () => Is.EqualTo(2));
+
+            AddStep("bindable's computation stores first, another store wins before its delivery", () =>
+            {
+                var requests = difficultyCache.HeldRequestsFor(beatmap);
+
+                requests[0].Release(new StarDifficulty(firstAttributes, firstPerformance));
+                Assert.That(SpinWait.SpinUntil(() => ReferenceEquals(storedDifficulty(beatmap)?.DifficultyAttributes, firstAttributes), held_request_timeout_ms), Is.True);
+
+                requests[1].Release(new StarDifficulty(latestAttributes, latestPerformance));
+                Assert.That(SpinWait.SpinUntil(() => other.IsCompleted, held_request_timeout_ms), Is.True);
+
+                Assert.That(storedDifficulty(beatmap)?.DifficultyAttributes, Is.SameAs(latestAttributes));
+                Assert.That(deliveries, Is.Empty);
+            });
+
+            AddUntilStep("delivered", () => deliveries.Count, () => Is.EqualTo(1));
+            AddAssert("delivered the latest publication's attributes", () => deliveries.Single().DifficultyAttributes, () => Is.SameAs(latestAttributes));
+            AddAssert("with its performance attributes", () => deliveries.Single().PerformanceAttributes, () => Is.SameAs(latestPerformance));
+            AddAssert("bindable has them", () => bindable.Value.DifficultyAttributes, () => Is.SameAs(latestAttributes));
+
+            AddStep("new bindable for the cached key", () => hitBindable = difficultyCache.GetBindableDifficulty(beatmap));
+            AddUntilStep("cache hit delivers the stored attributes", () => hitBindable.Value.DifficultyAttributes, () => Is.SameAs(latestAttributes));
+        }
+
+        [Test]
+        public void TestNullResultWithoutPublicationKeepsExistingValue()
+        {
+            var attributes = new DifficultyAttributes { StarRating = 4.0 };
+            var performance = new PerformanceAttributes { Total = 123 };
+
+            BeatmapInfo beatmap = null;
+            IBindable<StarDifficulty> bindable = null;
+            var deliveries = new List<StarDifficulty>();
+            int tasksRunBeforeRelease = 0;
+
+            AddStep("set computation function", () => difficultyCache.ComputeDifficulty = _ => new StarDifficulty(attributes, performance));
+            AddStep("create beatmap and bindable", () =>
+            {
+                beatmap = createDetachedBeatmap();
+                bindable = difficultyCache.GetBindableDifficulty(beatmap);
+            });
+            AddUntilStep("bindable has attributes", () => bindable.Value.DifficultyAttributes, () => Is.SameAs(attributes));
+
+            recordNotifications(() => beatmap, null, deliveries);
+            AddStep("hold each request", () => difficultyCache.HoldEachRequest());
+            AddStep("select NF", () => SelectedMods.Value = new[] { new OsuModNoFail() });
+            AddUntilStep("refresh request computing", () => difficultyCache.HeldRequestsFor(beatmap).Length, () => Is.EqualTo(1));
+            AddUntilStep("cache scheduler idle", () => !difficultyCache.SchedulerHasPendingTasks);
+
+            AddStep("complete the refresh without a value", () =>
+            {
+                tasksRunBeforeRelease = difficultyCache.SchedulerTasksRun;
+                difficultyCache.HeldRequestsFor(beatmap).Single().Release(null);
+            });
+
+            // With nothing else scheduled, the next task the cache runs is this request's completion.
+            AddUntilStep("completion ran", () => difficultyCache.SchedulerTasksRun > tasksRunBeforeRelease && !difficultyCache.SchedulerHasPendingTasks);
+            AddAssert("nothing delivered", () => deliveries, () => Is.Empty);
+            AddAssert("existing value and attributes kept", () => bindable.Value.DifficultyAttributes, () => Is.SameAs(attributes));
+            AddAssert("nothing stored", () => storedDifficulty(beatmap), () => Is.Null);
+        }
+
+        /// <remarks>
+        /// Accepted coverage limit (C6/N5): only eventual agreement after updates settle is tested.
+        /// The exact interleaving of a store between the delivery's locked read and its assignment is not forced, and isn't claimed covered.
+        /// </remarks>
+        [Test]
+        public void TestStoresRacingDeliveryConvergeAfterSettling()
+        {
+            BeatmapInfo beatmap = null;
+            IBindable<StarDifficulty> bindable = null;
+            Task<StarDifficulty?> second = null;
+            Task<StarDifficulty?> third = null;
+            var changed = new List<BeatmapInfo>();
+            var deliveries = new List<StarDifficulty>();
+            int computationsAtSettle = 0;
+            int reportsAtSettle = 0;
+
+            AddStep("create beatmap", () => beatmap = createDetachedBeatmap());
+            recordNotifications(() => beatmap, changed, deliveries);
+            AddStep("hold each request", () => difficultyCache.HoldEachRequest());
+
+            AddStep("start tracked bindable and two other callers", () =>
+            {
+                bindable = difficultyCache.GetBindableDifficulty(beatmap);
+                second = requestDirectly(beatmap);
+                third = requestDirectly(beatmap);
+            });
+            AddAssert("all computing", () => difficultyCache.HeldRequestsFor(beatmap).Length, () => Is.EqualTo(3));
+
+            AddStep("complete all three, letting the stores race the bindable's delivery", () =>
+            {
+                var requests = difficultyCache.HeldRequestsFor(beatmap);
+
+                requests[0].Release(new StarDifficulty(5.1, 0));
+                requests[1].Release(new StarDifficulty(5.2, 0));
+                Task.Run(() => requests[2].Release(new StarDifficulty(5.3, 0)));
+            });
+
+            AddUntilStep("updates settled", () => deliveries.Count == 1 && second.IsCompleted && third.IsCompleted && !difficultyCache.SchedulerHasPendingTasks);
+            AddStep("record settled state", () =>
+            {
+                computationsAtSettle = difficultyCache.ComputationRequests;
+                reportsAtSettle = changed.Count;
+            });
+
+            AddAssert("bindable agrees with the authoritative publication", () => bindable.Value.Stars, () => Is.EqualTo(storedDifficulty(beatmap)?.Stars));
+            AddAssert("publication is one of the stored values", () => storedDifficulty(beatmap)?.Stars, () => Is.AnyOf(5.1, 5.2, 5.3));
+
+            AddWaitStep("stay quiet", 10);
+            AddAssert("no eager calculation", () => difficultyCache.ComputationRequests, () => Is.EqualTo(computationsAtSettle));
+            AddAssert("no self-sustaining notifications", () => changed.Count, () => Is.EqualTo(reportsAtSettle));
+            AddAssert("still in agreement", () => bindable.Value.Stars, () => Is.EqualTo(storedDifficulty(beatmap)?.Stars));
+        }
+
+        #endregion
+
         private static BeatmapInfo createDetachedBeatmap() => new BeatmapInfo { ID = Guid.NewGuid(), StarRating = 4.0, Ruleset = new RulesetInfo { OnlineID = 0 } };
 
         private partial class TestBeatmapDifficultyCache : BeatmapDifficultyCache
@@ -1063,15 +1519,68 @@ namespace osu.Game.Tests.Beatmaps
                 pending?.SetResult(result);
             }
 
+            private readonly object heldRequestsLock = new object();
+            private readonly List<HeldRequest> heldRequests = new List<HeldRequest>();
+            private volatile bool holdEachRequest;
+
+            /// <summary>
+            /// Holds each subsequent computation separately, until it is released through <see cref="HeldRequestsFor"/>.
+            /// Released values still go through the base cache's storage and notification.
+            /// </summary>
+            public void HoldEachRequest() => holdEachRequest = true;
+
+            /// <summary>
+            /// The computations held for a beatmap, in the order they were requested.
+            /// </summary>
+            public HeldRequest[] HeldRequestsFor(BeatmapInfo beatmap)
+            {
+                lock (heldRequestsLock)
+                    return heldRequests.Where(r => r.Lookup.BeatmapInfo.Equals(beatmap)).ToArray();
+            }
+
+            public bool SchedulerHasPendingTasks => Scheduler.HasPendingTasks;
+
+            public int SchedulerTasksRun => Scheduler.TotalTasksRun;
+
             protected override Task<StarDifficulty?> ComputeValueAsync(DifficultyCacheLookup lookup, CancellationToken token = default)
             {
                 Interlocked.Increment(ref computationRequests);
+
+                if (holdEachRequest)
+                {
+                    var request = new HeldRequest(lookup, token);
+
+                    lock (heldRequestsLock)
+                        heldRequests.Add(request);
+
+                    return request.Completion.Task;
+                }
 
                 if (pendingComputation != null)
                     return pendingComputation.Task;
 
                 return Task.FromResult<StarDifficulty?>(ComputeDifficulty?.Invoke(lookup) ?? new StarDifficulty(BASE_STARS, 0));
             }
+        }
+
+        /// <summary>
+        /// One computation held by <see cref="TestBeatmapDifficultyCache.HoldEachRequest"/>.
+        /// </summary>
+        private class HeldRequest
+        {
+            public readonly BeatmapDifficultyCache.DifficultyCacheLookup Lookup;
+            public readonly CancellationToken Token;
+            public readonly TaskCompletionSource<StarDifficulty?> Completion = new TaskCompletionSource<StarDifficulty?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public HeldRequest(BeatmapDifficultyCache.DifficultyCacheLookup lookup, CancellationToken token)
+            {
+                Lookup = lookup;
+                Token = token;
+            }
+
+            public void Release(StarDifficulty? result) => Completion.TrySetResult(result);
+
+            public void Fail(Exception exception) => Completion.TrySetException(exception);
         }
     }
 }
