@@ -334,14 +334,37 @@ namespace osu.Game.Tests.Beatmaps
                 }
             });
 
-            AddAssert("thread budgets default to 1 worker for Standard, honour Custom, and labels avoid osu/fastest", () =>
+            AddAssert("thread budgets gate Standard on Satori + CPU/RAM tiers, honour Custom, and labels avoid osu/fastest", () =>
             {
-                var standard = ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20);
-                var custom = ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Custom, 7, 20);
+                const long gib = 1024L * 1024L * 1024L;
 
-                Assert.That(standard.ActiveWorkers, Is.EqualTo(1));
-                Assert.That(standard.BackgroundWorkers, Is.EqualTo(1));
-                Assert.That(standard.GentleSleep, Is.False);
+                // Stock runtimes (including ServerGC when isSatori == false) always stay at 1 worker in Standard mode.
+                var stock = ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: false, 32 * gib);
+                Assert.That(stock.ActiveWorkers, Is.EqualTo(1));
+                Assert.That(stock.BackgroundWorkers, Is.EqualTo(1));
+                Assert.That(stock.GentleSleep, Is.False);
+
+                // Satori CPU formula clamp(min(C/2, C-4), 1, 8) on 32 GiB.
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 2, isSatori: true, 32 * gib).ActiveWorkers, Is.EqualTo(1));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 4, isSatori: true, 32 * gib).ActiveWorkers, Is.EqualTo(1));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 6, isSatori: true, 32 * gib).ActiveWorkers, Is.EqualTo(2));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 8, isSatori: true, 32 * gib).ActiveWorkers, Is.EqualTo(4));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 12, isSatori: true, 32 * gib).ActiveWorkers, Is.EqualTo(6));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 16, isSatori: true, 32 * gib).ActiveWorkers, Is.EqualTo(8));
+                var satori20 = ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: true, 32 * gib);
+                Assert.That(satori20.ActiveWorkers, Is.EqualTo(8));
+                Assert.That(satori20.BackgroundWorkers, Is.EqualTo(4));
+
+                // Satori RAM tiers at 7 / 11 / 15 GiB on 20 cores.
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: true, (long)(6.9 * gib)).ActiveWorkers, Is.EqualTo(2));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: true, 7 * gib).ActiveWorkers, Is.EqualTo(4));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: true, (long)(10.9 * gib)).ActiveWorkers, Is.EqualTo(4));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: true, 11 * gib).ActiveWorkers, Is.EqualTo(6));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: true, (long)(14.9 * gib)).ActiveWorkers, Is.EqualTo(6));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: true, 15 * gib).ActiveWorkers, Is.EqualTo(8));
+                Assert.That(ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Balanced, 4, 20, isSatori: true, (long)(15.8 * gib)).ActiveWorkers, Is.EqualTo(8));
+
+                var custom = ModStarRatingSweeper.ComputeThreadBudgets(osu.Game.Configuration.StarRatingCalculationPerformanceMode.Custom, 7, 20, isSatori: false, 32 * gib);
                 Assert.That(custom.ActiveWorkers, Is.EqualTo(7));
                 Assert.That(custom.BackgroundWorkers, Is.EqualTo(3));
                 Assert.That(custom.GentleSleep, Is.False);
@@ -398,6 +421,54 @@ namespace osu.Game.Tests.Beatmaps
                 Assert.That(sweeper.IsActiveSweepRunningFor(osu, new Mod[] { new OsuModFlashlight() }), Is.False);
                 sweeper.Dispose();
             });
+        }
+
+        [Test]
+        public void TestMultiWorkerGameplayPauseStopsWorkersPromptly()
+        {
+            ModStarRatingStore store = null!;
+            ModStarRatingSweeper sweeper = null!;
+            Dictionary<string, int> calcVersions = null!;
+            RulesetInfo osu = null!;
+            BeatmapInfo osuMap = null!;
+            Mod[] dtMods = null!;
+            bool gameplayPaused = true;
+
+            AddStep("start 4-worker active sweep while gameplay is paused", () =>
+            {
+                store = new ModStarRatingStore();
+                osu = rulesetStore.GetRuleset("osu")!;
+                osuMap = importedSet.Beatmaps.First(b => b.Ruleset.ShortName == "osu");
+                dtMods = new Mod[] { new OsuModDoubleTime() };
+                calcVersions = rulesetStore.AvailableRulesets.ToDictionary(
+                    r => r.ShortName,
+                    r => r.CreateInstance().CreateDifficultyCalculator(beatmapManager.GetWorkingBeatmap(osuMap)).Version);
+
+                sweeper = new ModStarRatingSweeper(
+                    store,
+                    storage,
+                    realm,
+                    rulesetStore,
+                    calcVersions,
+                    isGameplayPaused: () => Volatile.Read(ref gameplayPaused),
+                    getPerformanceConfig: () => (global::osu.Game.Configuration.StarRatingCalculationPerformanceMode.Custom, 4));
+
+                sweeper.StartActiveSweep(osu, dtMods, allowConverted: false);
+            });
+
+            AddWaitStep("wait while paused", 3);
+
+            AddAssert("multi-worker sweep made no progress while gameplay paused", () =>
+                !sweeper.IsComboComplete(osu, dtMods, allowConverted: false)
+                && !store.TryGet(ModStarRatingKey.GetBeatmapContentKey(osuMap), ModStarRatingKey.Build(osu, dtMods), calcVersions["osu"], out _));
+
+            AddStep("resume from gameplay pause", () => Volatile.Write(ref gameplayPaused, false));
+
+            AddUntilStep("multi-worker sweep completes after unpause", () =>
+                sweeper.IsComboComplete(osu, dtMods, allowConverted: false)
+                && store.TryGet(ModStarRatingKey.GetBeatmapContentKey(osuMap), ModStarRatingKey.Build(osu, dtMods), calcVersions["osu"], out _));
+
+            AddStep("dispose sweeper", () => sweeper.Dispose());
         }
     }
 }

@@ -27,14 +27,14 @@ namespace osu.Game.Overlays.Settings.Sections.Torii
                 CreateItem(new EnumDropdownEntry<StarRatingCalculationPerformanceMode>
                 {
                     Caption = "Calculation mode",
-                    HintText = "Controls how background threads calculate mod-adjusted star ratings. Standard (recommended) uses a single background thread that yields during heavy frames, giving the quickest results with minimal CPU load.",
+                    HintText = "Controls how background threads calculate mod-adjusted star ratings. Standard (recommended) automatically scales worker threads to your CPU and memory when supported by the runtime, falling back to a single thread otherwise, and yields during heavy frames.",
                     Current = performanceMode,
                     Keywords = new[] { @"star", @"rating", @"mod", @"calculation", @"threads", @"cpu", @"performance", @"sort" },
                 }),
                 customThreadsItem = CreateItem(new SliderEntry<int>
                 {
                     Caption = "Custom calculation threads",
-                    HintText = "Number of worker threads used when Calculation mode is set to Custom. On desktop, 1 thread is usually quickest and lightest on CPU; higher values often slow calculation down due to memory overhead.",
+                    HintText = "Number of worker threads used when Calculation mode is set to Custom. Higher values speed up full-library sweeps when supported by the runtime, using more CPU and memory; otherwise 1 thread is recommended.",
                     Current = config.GetBindable<int>(OsuSetting.ToriiStarRatingCustomThreads),
                     KeyboardStep = 1,
                     Keywords = new[] { @"star", @"rating", @"threads", @"custom", @"cpu", @"performance" },

@@ -103,6 +103,7 @@ namespace osu.Game.Beatmaps
         private ModComboKey? idleKey;
         private string? idleBatchLabel;
         private string? idleQueuedNextLabel;
+        private string? lastLoggedBudgetKey;
         private int idleDone;
         private int idleAlreadyCached;
         private int idleTotalEligible;
@@ -142,22 +143,75 @@ namespace osu.Game.Beatmaps
             int customThreads,
             int processorCount)
         {
+            return ComputeThreadBudgets(
+                mode,
+                customThreads,
+                processorCount,
+                SweepRuntimeInfo.Current.IsSatori,
+                GC.GetGCMemoryInfo().TotalAvailableMemoryBytes);
+        }
+
+        public static (int ActiveWorkers, int BackgroundWorkers, bool GentleSleep) ComputeThreadBudgets(
+            StarRatingCalculationPerformanceMode mode,
+            int customThreads,
+            int processorCount,
+            bool isSatori,
+            long totalAvailableMemoryBytes)
+        {
             int cores = Math.Max(1, processorCount);
 
-            return mode switch
+            if (mode == StarRatingCalculationPerformanceMode.Custom)
             {
-                StarRatingCalculationPerformanceMode.Custom => (
+                return (
                     Math.Clamp(customThreads, 1, cores),
                     Math.Clamp(customThreads / 2, 1, Math.Max(1, cores / 2)),
-                    false),
-                _ => (1, 1, false),
-            };
+                    false);
+            }
+
+            if (!isSatori)
+                return (1, 1, false);
+
+            int cpuWorkers = Math.Clamp(Math.Min(cores / 2, cores - 4), 1, 8);
+            int ramCap = computeRamWorkerCap(totalAvailableMemoryBytes);
+            int active = Math.Min(cpuWorkers, ramCap);
+            int background = Math.Clamp(active / 2, 1, 4);
+
+            return (active, background, false);
+        }
+
+        private static int computeRamWorkerCap(long totalAvailableMemoryBytes)
+        {
+            const long gib = 1024L * 1024L * 1024L;
+
+            if (totalAvailableMemoryBytes < 7 * gib)
+                return 2;
+
+            if (totalAvailableMemoryBytes < 11 * gib)
+                return 4;
+
+            if (totalAvailableMemoryBytes < 15 * gib)
+                return 6;
+
+            return 8;
         }
 
         private (int ActiveWorkers, int BackgroundWorkers, bool GentleSleep) getThreadBudgets()
         {
             var (mode, customThreads) = getPerformanceConfig();
-            return ComputeThreadBudgets(mode, customThreads, Environment.ProcessorCount);
+            var runtime = SweepRuntimeInfo.Current;
+            long totalRamBytes = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+            var budget = ComputeThreadBudgets(mode, customThreads, Environment.ProcessorCount, runtime.IsSatori, totalRamBytes);
+
+            string logKey = $"{runtime.Kind}:{mode}:{customThreads}:{Environment.ProcessorCount}:{budget.ActiveWorkers}:{budget.BackgroundWorkers}";
+            if (!string.Equals(Interlocked.Exchange(ref lastLoggedBudgetKey, logKey), logKey, StringComparison.Ordinal))
+            {
+                Logger.Log(
+                    $"[ModStarRatingSweeper] Runtime={runtime.Kind} (IsSatori={runtime.IsSatori}, IsServerGC={runtime.IsServerGC}, DetectMs={runtime.DetectMs:F1}), "
+                    + $"Mode={mode}, Cores={Environment.ProcessorCount}, TotalRamGiB={totalRamBytes / (1024.0 * 1024.0 * 1024.0):F2} -> "
+                    + $"ActiveWorkers={budget.ActiveWorkers}, BackgroundWorkers={budget.BackgroundWorkers}");
+            }
+
+            return budget;
         }
 
         public bool IsActiveSweepRunningFor(RulesetInfo? ruleset, IEnumerable<Mod>? mods)
